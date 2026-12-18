@@ -74,12 +74,24 @@ export { containsJsx, planRename } from "./check/renames.ts";
 export type { RenamePlan, TargetExtension } from "./check/renames.ts";
 export { findEscapeHatches, strictnessScore } from "./check/escapeHatches.ts";
 export type { EscapeHatch, EscapeHatchKind } from "./check/escapeHatches.ts";
-export { checkFile, checkFiles } from "./check/checker.ts";
+export {
+  CheckService,
+  checkFile,
+  checkFiles,
+  checkProject,
+  enforceStrictOptions,
+  STRICT_OVERRIDES,
+} from "./check/checker.ts";
 export type { CheckResult, DiagnosticInfo } from "./check/checker.ts";
 export {
   buildInstallArgs,
   detectDevDependencies,
+  detectReactMajor,
   installDevDependencies,
+  lithifyTypescriptVersion,
+  typescriptSpec,
+  typesReactDomSpec,
+  typesReactSpec,
 } from "./check/deps.ts";
 export type { InstallResult, InstallRunner } from "./check/deps.ts";
 export {

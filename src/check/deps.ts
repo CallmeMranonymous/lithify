@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { builtinModules } from "node:module";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { discoverSourceFiles } from "../scan/discover.ts";
 import { analyzeSource } from "../scan/patterns.ts";
 import { detectTestCommand, isNodeTestCommand } from "./testRunner.ts";
@@ -23,18 +24,84 @@ export type InstallRunner = (
 ) => { status: number | null; stdout: string; stderr: string };
 
 /**
+ * The exact TypeScript version Lithify itself runs on, read from Lithify's
+ * own installed package. The target repo gets the same version so the
+ * compiler that checks files behaves identically to Lithify's.
+ */
+export function lithifyTypescriptVersion(): string | undefined {
+  try {
+    // src/check/deps.ts and dist/check/deps.js are both two levels below the package root.
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const pkgPath = path.join(here, "..", "..", "node_modules", "typescript", "package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
+    return typeof pkg.version === "string" ? pkg.version : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** `typescript@<exact Lithify version>` — or bare `typescript` if unreadable. */
+export function typescriptSpec(): string {
+  const version = lithifyTypescriptVersion();
+  return version !== undefined ? `typescript@${version}` : "typescript";
+}
+
+/** Major version of React the repo uses: the installed package first, then
+ *  the range declared in package.json dependencies. */
+export function detectReactMajor(repoRoot: string): number | undefined {
+  const absRoot = path.resolve(repoRoot);
+  const installed = path.join(absRoot, "node_modules", "react", "package.json");
+  if (fs.existsSync(installed)) {
+    try {
+      const pkg = JSON.parse(fs.readFileSync(installed, "utf8")) as { version?: string };
+      const major = leadingMajor(pkg.version);
+      if (major !== undefined) return major;
+    } catch {
+      // fall through to package.json
+    }
+  }
+  const pkg = readPackageJson(absRoot);
+  const deps = (pkg?.["dependencies"] ?? {}) as Record<string, unknown>;
+  const peerDeps = (pkg?.["peerDependencies"] ?? {}) as Record<string, unknown>;
+  const declared = deps["react"] ?? peerDeps["react"];
+  return leadingMajor(typeof declared === "string" ? declared : undefined);
+}
+
+/** `@types/react@^<major>` matching the installed React major version. */
+export function typesReactSpec(repoRoot: string): string {
+  const major = detectReactMajor(repoRoot);
+  return major !== undefined ? `@types/react@^${major}` : "@types/react";
+}
+
+/** `@types/react-dom@^<major>` matching the installed React major version. */
+export function typesReactDomSpec(repoRoot: string): string {
+  const major = detectReactMajor(repoRoot);
+  return major !== undefined ? `@types/react-dom@^${major}` : "@types/react-dom";
+}
+
+/**
  * Dev dependencies a target repo needs for strict TypeScript checking:
- * `typescript` always, `@types/*` based on what the source actually uses, and
- * `tsx` when the repo's test command is Node-based (needed to run the tests
- * against migrated .ts files).
+ * - `typescript` pinned to the exact version Lithify uses;
+ * - `@types/react` / `@types/react-dom` matched to the installed React major
+ *   version (`@types/react-dom` only when react-dom is actually used);
+ * - `@types/prop-types`, `@types/node` based on what the source uses;
+ * - `tsx` when the repo's test command is Node-based (to run tests against
+ *   migrated .ts files).
  */
 export function detectDevDependencies(repoRoot: string): string[] {
   const absRoot = path.resolve(repoRoot);
-  const deps = new Set<string>(["typescript"]);
+  const deps = new Set<string>([typescriptSpec()]);
+  const pkg = readPackageJson(absRoot);
+  const declaredDeps = {
+    ...(pkg?.dependencies as Record<string, unknown> | undefined),
+    ...(pkg?.devDependencies as Record<string, unknown> | undefined),
+  };
+
   let reactComponent = false;
   let reactHook = false;
   let propTypes = false;
   let usesNode = false;
+  let importsReactDom = false;
 
   for (const rel of discoverSourceFiles(absRoot)) {
     const source = fs.readFileSync(path.join(absRoot, ...rel.split("/")), "utf8");
@@ -49,10 +116,16 @@ export function detectDevDependencies(repoRoot: string): string[] {
     ) {
       usesNode = true;
     }
+    if (specifiers.some((s) => s === "react-dom" || s.startsWith("react-dom/"))) {
+      importsReactDom = true;
+    }
   }
 
-  if (reactComponent || reactHook) deps.add("@types/react");
-  if (reactComponent) deps.add("@types/react-dom");
+  if (reactComponent || reactHook) deps.add(typesReactSpec(absRoot));
+  // Only add @types/react-dom when react-dom is actually used (declared or imported).
+  if (reactComponent && (importsReactDom || declaredDeps["react-dom"] !== undefined)) {
+    deps.add(typesReactDomSpec(absRoot));
+  }
   if (propTypes) deps.add("@types/prop-types");
   if (usesNode) deps.add("@types/node");
   const testCommand = detectTestCommand(absRoot);
@@ -86,6 +159,23 @@ export function installDevDependencies(
     packages: [...packages],
     outputTail: output.length <= 2000 ? output : output.slice(output.length - 2000),
   };
+}
+
+function leadingMajor(version: string | undefined): number | undefined {
+  if (typeof version !== "string") return undefined;
+  const match = /(\d+)/.exec(version);
+  return match ? Number(match[1]) : undefined;
+}
+
+function readPackageJson(absRoot: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(fs.readFileSync(path.join(absRoot, "package.json"), "utf8"));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function defaultInstallRunner(

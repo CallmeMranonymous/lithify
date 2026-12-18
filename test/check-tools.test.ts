@@ -6,7 +6,10 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import {
   buildInstallArgs,
   detectDevDependencies,
+  detectReactMajor,
   installDevDependencies,
+  lithifyTypescriptVersion,
+  typescriptSpec,
 } from "../src/check/deps.ts";
 import { ensureGitExclude, LITHIFY_EXCLUDE_ENTRY } from "../src/check/gitExclude.ts";
 import {
@@ -91,18 +94,54 @@ describe("dev dependencies", () => {
     expect(install.outputTail).toContain("network down");
   });
 
-  it("detects the dev dependencies the fixture needs", () => {
+  it("pins TypeScript to the exact version Lithify uses", () => {
+    const installed = (
+      JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "node_modules", "typescript", "package.json"), "utf8")) as {
+        version: string;
+      }
+    ).version;
+    expect(lithifyTypescriptVersion()).toBe(installed);
+    expect(typescriptSpec()).toBe(`typescript@${installed}`);
+
     const repo = copyFixture();
     const deps = detectDevDependencies(repo);
-    // Fixture: React components + PropTypes + node: builtins + `node --test`.
+    expect(deps).toContain(`typescript@${installed}`);
+    // Not a bare range — the exact same version Lithify runs on.
+    expect(deps).not.toContain("typescript");
+  });
+
+  it("matches @types/react to the installed React major and omits @types/react-dom when react-dom is unused", () => {
+    const repo = copyFixture(); // react ^18.3.0, no react-dom anywhere
+    expect(detectReactMajor(repo)).toBe(18);
+    const deps = detectDevDependencies(repo);
     expect(deps).toEqual([
       "@types/node",
       "@types/prop-types",
-      "@types/react",
-      "@types/react-dom",
+      "@types/react@^18",
       "tsx",
-      "typescript",
+      typescriptSpec(),
     ]);
+    expect(deps.some((d) => d.startsWith("@types/react-dom"))).toBe(false);
+  });
+
+  it("adds @types/react-dom matched to the React major when react-dom is used", () => {
+    const repo = copyFixture();
+    const pkgPath = path.join(repo, "package.json");
+    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { dependencies: Record<string, string> };
+    pkg.dependencies["react-dom"] = "^18.3.0";
+    fs.writeFileSync(pkgPath, JSON.stringify(pkg, null, 2));
+    const deps = detectDevDependencies(repo);
+    expect(deps).toContain("@types/react@^18");
+    expect(deps).toContain("@types/react-dom@^18");
+  });
+
+  it("uses the installed react package major when node_modules/react exists", () => {
+    const repo = copyFixture();
+    const reactDir = path.join(repo, "node_modules", "react");
+    fs.mkdirSync(reactDir, { recursive: true });
+    fs.writeFileSync(path.join(reactDir, "package.json"), JSON.stringify({ name: "react", version: "19.1.0" }));
+    expect(detectReactMajor(repo)).toBe(19);
+    expect(detectDevDependencies(repo)).toContain("@types/react@^19");
   });
 });
 
@@ -159,6 +198,28 @@ describe("test summary parsing and baseline classification", () => {
     );
     expect(classifyTestResult(baselineFail, result({}))).toBe("fixed");
     expect(classifyTestResult(undefined, result({ ok: false, exitCode: 1 }))).toBe("new-failure");
+  });
+
+  it("returns 'unknown' when both runs fail and the pass/fail counts are unknown", () => {
+    const unparsed = result({ ok: false, exitCode: 1, passed: null, failed: null });
+    const unparsedBaseline = result({ ok: false, exitCode: 1, passed: null, failed: null });
+    // Both fail, neither count parseable: cannot claim same-as-baseline.
+    expect(classifyTestResult(unparsedBaseline, unparsed)).toBe("unknown");
+    // Baseline count unknown, current known: still unknown.
+    expect(classifyTestResult(unparsedBaseline, result({ ok: false, exitCode: 1, passed: 3, failed: 1 }))).toBe(
+      "unknown",
+    );
+    // Baseline known, current count unknown: still unknown.
+    expect(
+      classifyTestResult(result({ ok: false, exitCode: 1, passed: 3, failed: 1 }), unparsed),
+    ).toBe("unknown");
+    // Counts known on both sides: the normal verdicts still apply.
+    expect(
+      classifyTestResult(
+        result({ ok: false, exitCode: 1, passed: 3, failed: 1 }),
+        result({ ok: false, exitCode: 1, passed: 3, failed: 1 }),
+      ),
+    ).toBe("same-as-baseline");
   });
 
   it("records the pre-migration baseline on disk", () => {

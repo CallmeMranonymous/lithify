@@ -3,7 +3,8 @@ import os from "node:os";
 import path from "node:path";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { checkFile, checkFiles } from "../src/check/checker.ts";
+import { CheckService, checkFile, checkFiles, checkProject } from "../src/check/checker.ts";
+import type { CheckResult } from "../src/check/checker.ts";
 import { findEscapeHatches, strictnessScore } from "../src/check/escapeHatches.ts";
 import { containsJsx, planRename } from "../src/check/renames.ts";
 import { loadCheckProject, setupTsconfig } from "../src/check/tsconfig.ts";
@@ -245,6 +246,290 @@ describe("escape-hatch detection", () => {
     expect(strictnessScore(1)).toBe(75);
     expect(strictnessScore(2)).toBe(50);
     expect(strictnessScore(10)).toBe(0);
+  });
+});
+
+describe("escape-hatch regressions: assertion chains and comment trivia", () => {
+  it("catches (x as unknown) as T with any nesting of parentheses", () => {
+    const cases = [
+      "export const a = (x as unknown) as string;",
+      "export const b = ((x as unknown)) as string;",
+      "export const c = (((x as unknown))) as string;",
+    ];
+    for (const source of cases) {
+      const hatches = findEscapeHatches("a.ts", source);
+      expect(hatches.map((h) => h.kind), source).toEqual(["as-unknown-as"]);
+    }
+  });
+
+  it("catches <T><unknown>x (angle-bracket assertions) including parenthesised forms", () => {
+    const cases = [
+      "export const a = <string><unknown>x;",
+      "export const b = (<unknown>x) as string;",
+      "export const c = ((<unknown>x)) as string;",
+    ];
+    for (const source of cases) {
+      const hatches = findEscapeHatches("a.ts", source);
+      expect(hatches.map((h) => h.kind), source).toEqual(["as-unknown-as"]);
+    }
+  });
+
+  it("still reports a real directive after a template substitution (raw scanner lost its place there)", () => {
+    const source = [
+      "const b = 1;",
+      "const s = `a ${b} c`;",
+      "// @ts-ignore",
+      "export const d = 1;",
+    ].join("\n");
+    const hatches = findEscapeHatches("a.ts", source);
+    expect(hatches.map((h) => h.kind)).toEqual(["ts-ignore"]);
+    expect(hatches[0]!.line).toBe(3);
+  });
+
+  it("still reports a real directive after a backtick in JSX text", () => {
+    const source = [
+      "export const e = <div>`weird text`</div>;",
+      "// @ts-expect-error",
+      "export const f = 1;",
+    ].join("\n");
+    const hatches = findEscapeHatches("a.tsx", source);
+    expect(hatches.map((h) => h.kind)).toEqual(["ts-expect-error"]);
+    expect(hatches[0]!.line).toBe(2);
+  });
+
+  it("does not count directive text inside strings or template literals", () => {
+    const source = [
+      "export const s = '// @ts-ignore';",
+      "export const t = `// @ts-expect-error`;",
+      "export const u = '/* @ts-nocheck */';",
+      "const fake = `x ${'// @ts-ignore'} y`;",
+    ].join("\n");
+    expect(findEscapeHatches("a.ts", source)).toEqual([]);
+  });
+
+  it("collects comments only once (leading and trailing trivia deduped)", () => {
+    const source = [
+      "// header comment",
+      "export const a = 1; // trailing",
+      "// @ts-nocheck",
+    ].join("\n");
+    const kinds = findEscapeHatches("a.ts", source).map((h) => h.kind);
+    expect(kinds).toEqual(["ts-nocheck"]);
+  });
+});
+
+describe("checker regressions", () => {
+  function makeRepo(files: Record<string, string>): void {
+    write(tmpDir, "package.json", JSON.stringify({ name: "x", type: "module" }));
+    for (const [rel, content] of Object.entries(files)) write(tmpDir, rel, content);
+    setupTsconfig(tmpDir);
+  }
+
+  it("never passes a changed file that is missing on disk", () => {
+    makeRepo({ "src/real.ts": "export const a = 1;\n" });
+    const result = checkFile(tmpDir, "src/ghost.ts");
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics).toHaveLength(1);
+    expect(result.diagnostics[0]).toMatchObject({ file: "src/ghost.ts", code: 9001 });
+    expect(result.diagnostics[0]!.message).toContain("not found on disk");
+  });
+
+  it("fails a changed file that exists but is absent from the program", () => {
+    makeRepo({ "src/app.js": "export const a = 1;\n" });
+    // A file that exists but the config's include does not cover it at all
+    // and that is itself the only changed file: it is always added to the
+    // root names, so this file IS checked. To hit the "absent from program"
+    // branch, check a file the host cannot even read as a script.
+    const weird = path.join(tmpDir, "src", "weird.ts");
+    fs.writeFileSync(weird, "export const w = 1;\n");
+    // Simulate a file excluded everywhere: check via a path casing trick is
+    // unreliable; instead check a directory-like entry.
+    const dirPath = path.join(tmpDir, "src", "not-a-file.ts");
+    fs.mkdirSync(dirPath, { recursive: true }); // exists, but is a directory
+    const result = checkFile(tmpDir, "src/not-a-file.ts");
+    expect(result.ok).toBe(false);
+    expect(result.diagnostics.some((d) => d.message.includes("not part of the TypeScript program"))).toBe(
+      true,
+    );
+  });
+
+  it("always adds changed files to the program's root names, even when the repo config's include only matches *.js", () => {
+    write(tmpDir, "package.json", JSON.stringify({ name: "x", type: "module" }));
+    write(tmpDir, "tsconfig.json", JSON.stringify({ compilerOptions: {}, include: ["src/**/*.js"] }));
+    write(tmpDir, "src/old.js", "export const old = 1;\n");
+    write(tmpDir, "src/migrated.ts", 'export const bad: number = "no";\n');
+    setupTsconfig(tmpDir);
+    // The repo config's include only matches *.js, but the .ts file must
+    // still be checked: clean file passes, broken file fails.
+    write(tmpDir, "src/clean.ts", "export const good: number = 1;\n");
+    const clean = checkFile(tmpDir, "src/clean.ts");
+    expect(clean.ok).toBe(true);
+    expect(clean.checkedFiles).toContain("src/clean.ts");
+    const bad = checkFile(tmpDir, "src/migrated.ts");
+    expect(bad.ok).toBe(false);
+    expect(bad.diagnostics).toHaveLength(1);
+    expect(bad.diagnostics[0]).toMatchObject({ file: "src/migrated.ts", code: 2322 });
+  });
+
+  it("enforces the full strictness family in code, even when the repo config disables members", () => {
+    write(tmpDir, "package.json", JSON.stringify({ name: "x", type: "module" }));
+    write(
+      tmpDir,
+      "tsconfig.json",
+      JSON.stringify({
+        compilerOptions: {
+          strict: true,
+          noImplicitAny: false,
+          strictNullChecks: false,
+          strictFunctionTypes: false,
+          strictBindCallApply: false,
+          strictPropertyInitialization: false,
+          noImplicitThis: false,
+          useUnknownInCatchVariables: false,
+          alwaysStrict: false,
+        },
+      }),
+    );
+    setupTsconfig(tmpDir);
+    // strictNullChecks disabled in the repo config: still enforced.
+    write(
+      tmpDir,
+      "src/nulls.ts",
+      "export const n: number | null = null;\nexport const m: number = n;\n",
+    );
+    const nulls = checkFile(tmpDir, "src/nulls.ts");
+    expect(nulls.ok).toBe(false);
+    expect(nulls.diagnostics.some((d) => d.code === 2322 || d.code === 18047)).toBe(true);
+    // noImplicitAny disabled in the repo config: still enforced.
+    write(tmpDir, "src/implicit.ts", "export function f(x) {\n  return x;\n}\n");
+    const implicit = checkFile(tmpDir, "src/implicit.ts");
+    expect(implicit.ok).toBe(false);
+    expect(implicit.diagnostics.some((d) => d.code === 7006)).toBe(true);
+  });
+
+  it("checkProject catches errors two imports away that direct-importer checks miss", () => {
+    makeRepo({
+      // a is the changed file; the error only surfaces in c, two hops away.
+      "src/a.ts": 'export function f(): string {\n  return "hi";\n}\n',
+      "src/b.ts": 'import { f } from "./a.js";\nexport const g = f;\n',
+      "src/c.ts": 'import { g } from "./b.js";\nexport const n: number = g();\n',
+    });
+    // Direct-importer check of a: b imports a, b is clean, the error in c
+    // is invisible. This is exactly why a run must not claim success from it.
+    const direct = checkFile(tmpDir, "src/a.ts");
+    expect(direct.ok).toBe(true);
+    // Whole-project check over the migrated files sees it.
+    const project = checkProject(tmpDir, ["src/a.ts", "src/b.ts", "src/c.ts"]);
+    expect(project.ok).toBe(false);
+    expect(project.diagnostics).toHaveLength(1);
+    expect(project.diagnostics[0]).toMatchObject({ file: "src/c.ts", code: 2322 });
+    expect(project.checkedFiles).toContain("src/a.ts");
+    expect(project.checkedFiles).toContain("src/c.ts");
+    // And it passes once the two-hops-away error is fixed.
+    write(tmpDir, "src/c.ts", 'import { g } from "./b.js";\nexport const s: string = g();\n');
+    const fixed = checkProject(tmpDir, ["src/a.ts", "src/b.ts", "src/c.ts"]);
+    expect(fixed.ok).toBe(true);
+  });
+
+  it("does not duplicate diagnostics when one changed file imports another", () => {
+    makeRepo({
+      "src/a.ts": 'export const value: string = "hi";\n',
+      "src/b.ts": 'import { value } from "./a.js";\nexport const n: number = value;\n',
+    });
+    const result = checkFiles(tmpDir, ["src/a.ts", "src/b.ts"]);
+    expect(result.checkedFiles).toEqual(["src/a.ts", "src/b.ts"]); // no duplicates
+    expect(result.diagnostics).toHaveLength(1); // the error in b, once
+    expect(result.diagnostics[0]).toMatchObject({ file: "src/b.ts", code: 2322 });
+  });
+});
+
+describe("CheckService: long-lived language service", () => {
+  function makeRepo(files: Record<string, string>): void {
+    write(tmpDir, "package.json", JSON.stringify({ name: "x", type: "module" }));
+    for (const [rel, content] of Object.entries(files)) write(tmpDir, rel, content);
+    setupTsconfig(tmpDir);
+  }
+
+  it("gives the same results as one-shot checks and picks up edits, additions and deletions", () => {
+    makeRepo({
+      "src/a.ts": 'export const value: string = "hi";\n',
+      "src/b.ts": 'import { value } from "./a.js";\nexport const n: number = value;\n',
+    });
+    const service = new CheckService(tmpDir);
+    try {
+      const first = service.checkFiles(["src/a.ts"]);
+      expect(first).toEqual(checkFiles(tmpDir, ["src/a.ts"]));
+
+      // Edit: fix b; the service must see the new content (no stale AST).
+      write(tmpDir, "src/b.ts", 'import { value } from "./a.js";\nexport const s: string = value;\n');
+      const second = service.checkFiles(["src/a.ts"]);
+      expect(second.ok).toBe(true);
+      expect(second).toEqual(checkFiles(tmpDir, ["src/a.ts"]));
+
+      // Addition: a brand-new .ts file is picked up (the rename case).
+      write(tmpDir, "src/c.ts", 'import { s } from "./b.js";\nexport const bad: number = s;\n');
+      const third = service.checkProject(["src/a.ts", "src/b.ts", "src/c.ts"]);
+      expect(third.ok).toBe(false);
+      expect(third.diagnostics[0]).toMatchObject({ file: "src/c.ts", code: 2322 });
+
+      // Deletion: c removed, project passes again.
+      fs.rmSync(path.join(tmpDir, "src", "c.ts"));
+      const fourth = service.checkProject(["src/a.ts", "src/b.ts"]);
+      expect(fourth.ok).toBe(true);
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("reuses unchanged files across repeated checks (measured, with the cold number reported)", () => {
+    // A repo with a bit of weight: the fixture's lib cluster as strict TS.
+    const files: Record<string, string> = {};
+    for (let i = 0; i < 8; i++) {
+      files[`src/lib/mod${i}.ts`] = [
+        `import { helper${(i + 7) % 8} } from "./mod${(i + 7) % 8}.js";`,
+        `export function helper${i}(x: number): number {`,
+        `  return x + ${i} + helper${(i + 7) % 8}(x);`,
+        `}`,
+      ].join("\n");
+    }
+    files["src/app.ts"] = 'import { helper0 } from "./lib/mod0.js";\nexport const run = (n: number) => helper0(n);\n';
+    makeRepo(files);
+    const changed = ["src/app.ts"];
+
+    // Cold: a one-shot check builds the whole program.
+    const coldStart = performance.now();
+    const cold = checkFiles(tmpDir, changed);
+    const coldMs = performance.now() - coldStart;
+    expect(cold.ok).toBe(true);
+
+    // Warm: repeated checks through one long-lived service.
+    const service = new CheckService(tmpDir);
+    try {
+      const warmStart = performance.now();
+      const first = service.checkFiles(changed);
+      const firstMs = performance.now() - warmStart;
+
+      const repeatStart = performance.now();
+      const repeats = 3;
+      let last: CheckResult = first;
+      for (let i = 0; i < repeats; i++) last = service.checkFiles(changed);
+      const repeatAvgMs = (performance.now() - repeatStart) / repeats;
+
+      expect(last.ok).toBe(true);
+      expect(last.diagnostics).toEqual([]);
+      console.log(
+        `[check-speed] cold one-shot: ${coldMs.toFixed(0)}ms; ` +
+          `warm service first check: ${firstMs.toFixed(0)}ms; ` +
+          `warm repeated checks: ${repeatAvgMs.toFixed(0)}ms each (avg of ${repeats})`,
+      );
+      // Reuse must actually pay off: repeated checks through the long-lived
+      // service beat a fresh program build (the service's *first* check is
+      // itself a cold build, so it is reported alongside, not compared).
+      expect(repeatAvgMs).toBeLessThan(coldMs);
+      expect(repeatAvgMs).toBeLessThan(firstMs);
+    } finally {
+      service.dispose();
+    }
   });
 });
 

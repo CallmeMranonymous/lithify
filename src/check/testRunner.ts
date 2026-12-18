@@ -131,11 +131,13 @@ export function readTestBaseline(repoRoot: string): TestBaseline | undefined {
   }
 }
 
-export type TestVerdict = "pass" | "fixed" | "same-as-baseline" | "new-failure";
+export type TestVerdict = "pass" | "fixed" | "same-as-baseline" | "new-failure" | "unknown";
 
 /**
  * Compare a post-migration run to the baseline. A failing run with a failing
- * baseline is "same-as-baseline" unless more tests fail than before.
+ * baseline is "same-as-baseline" only when the failure counts are known and
+ * not worse than before; if both runs fail but the counts could not be parsed,
+ * the verdict is "unknown" — never a guessed "same-as-baseline".
  */
 export function classifyTestResult(
   baseline: TestRunResult | undefined,
@@ -145,9 +147,8 @@ export function classifyTestResult(
     return baseline !== undefined && !baseline.ok ? "fixed" : "pass";
   }
   if (baseline !== undefined && !baseline.ok) {
-    if (baseline.failed !== null && current.failed !== null && current.failed > baseline.failed) {
-      return "new-failure";
-    }
+    if (baseline.failed === null || current.failed === null) return "unknown";
+    if (current.failed > baseline.failed) return "new-failure";
     return "same-as-baseline";
   }
   return "new-failure";

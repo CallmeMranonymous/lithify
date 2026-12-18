@@ -23,19 +23,21 @@ export interface EscapeHatch {
  * Find escape hatches with the compiler API — never with regexes on raw
  * source:
  *
- * - `any` as a type annotation / type argument (`AnyKeyword` AST nodes).
- *   The word "any" in a comment or a string literal is not a type node and
- *   never counts.
- * - `as any` (an `AsExpression` whose type is `any`) — counted once as
- *   "as-any", not again as "any".
- * - `as unknown as X` (an `AsExpression` to `unknown` that is itself the
- *   operand of another `AsExpression`) — counted once as "as-unknown-as".
- * - `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` in comment tokens.
+ * - `any` as a type annotation / type argument (`AnyKeyword` AST nodes). The
+ *   word "any" in a comment or a string literal is not a type node and never
+ *   counts.
+ * - Assertion chains, `x as T1 as T2 …`, `<T1><T2>x`, with any nesting of
+ *   parentheses around the operands: a link typed `any` counts once as
+ *   "as-any" (and no per-link "any" on top); a chain of two or more links
+ *   through `unknown` counts once as "as-unknown-as".
+ * - `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck` in comment trivia taken
+ *   from the parsed AST's token positions. (A raw scanner is not used: it
+ *   loses its place after a template substitution like `` `a ${b} c` `` and
+ *   after backticks in JSX text.) Directives inside string or template
+ *   literals are not comment trivia and never count.
  */
 export function findEscapeHatches(fileName: string, source: string): EscapeHatch[] {
-  const scriptKind = path.posix.extname(fileName).toLowerCase() === ".tsx"
-    ? ts.ScriptKind.TSX
-    : ts.ScriptKind.TS;
+  const scriptKind = /\.(tsx|jsx)$/i.test(fileName) ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
   const sourceFile = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, scriptKind);
   const hatches: EscapeHatch[] = [];
 
@@ -52,22 +54,70 @@ export function findEscapeHatches(fileName: string, source: string): EscapeHatch
     });
   };
 
+  const skipParens = (node: ts.Node): ts.Node => {
+    let current = node;
+    while (ts.isParenthesizedExpression(current)) current = current.expression;
+    return current;
+  };
+
+  // `x as T` is an AsExpression; `<T>x` is a TypeAssertionExpression.
+  // Both carry `.type` and `.expression` and chain the same way.
+  type AssertionNode = ts.AsExpression | ts.TypeAssertion;
+  const isAssertion = (node: ts.Node): node is AssertionNode =>
+    ts.isAsExpression(node) || ts.isTypeAssertionExpression(node);
+
+  /** The assertion this node is an operand of, if any, ignoring parentheses. */
+  const enclosingAssertion = (node: ts.Node): AssertionNode | undefined => {
+    let current: ts.Node | undefined = node.parent;
+    while (current !== undefined && ts.isParenthesizedExpression(current)) current = current.parent;
+    return current !== undefined && isAssertion(current) ? current : undefined;
+  };
+
+  /** Process one maximal assertion chain: `a as T1 as T2`, `<T1><T2>a`, with
+   *  parentheses anywhere between the links. */
+  const processAssertionChain = (head: AssertionNode): void => {
+    const links: AssertionNode[] = [];
+    let current: AssertionNode = head;
+    for (;;) {
+      links.push(current);
+      const next = skipParens(current.expression);
+      if (isAssertion(next)) current = next;
+      else break;
+    }
+
+    const anyLinks = links.filter((l) => l.type.kind === ts.SyntaxKind.AnyKeyword);
+    if (anyLinks.length > 0) {
+      // `x as unknown as any` is one escape that lands on any: count the
+      // any links, not the unknown stepping stones.
+      for (const link of anyLinks) {
+        add("as-any", link.getStart(sourceFile), link.getEnd() - link.getStart(sourceFile));
+      }
+    } else if (links.length >= 2) {
+      for (const link of links) {
+        if (link.type.kind === ts.SyntaxKind.UnknownKeyword) {
+          add(
+            "as-unknown-as",
+            head.getStart(sourceFile),
+            head.getEnd() - head.getStart(sourceFile),
+          );
+        }
+      }
+    }
+
+    // Type arguments inside link types still count (`x as Foo<any>`).
+    for (const link of links) {
+      if (link.type.kind !== ts.SyntaxKind.AnyKeyword) visit(link.type);
+    }
+    // Only the innermost operand is a normal expression; inner AsExpressions
+    // were handled as part of this chain.
+    visit(skipParens(links[links.length - 1]!.expression));
+  };
+
   const visit = (node: ts.Node): void => {
-    if (ts.isAsExpression(node)) {
-      if (node.type.kind === ts.SyntaxKind.AnyKeyword) {
-        add("as-any", node.getStart(sourceFile), node.getEnd() - node.getStart(sourceFile));
-        visit(node.expression);
-        return;
-      }
-      if (
-        node.type.kind === ts.SyntaxKind.UnknownKeyword &&
-        node.parent !== undefined &&
-        ts.isAsExpression(node.parent)
-      ) {
-        add("as-unknown-as", node.parent.getStart(sourceFile), node.parent.getEnd() - node.parent.getStart(sourceFile));
-        visit(node.expression);
-        return;
-      }
+    if (isAssertion(node)) {
+      if (enclosingAssertion(node) === undefined) processAssertionChain(node);
+      // Non-head links are handled by their chain's head.
+      return;
     }
     if (node.kind === ts.SyntaxKind.AnyKeyword) {
       add("any", node.getStart(sourceFile), node.getEnd() - node.getStart(sourceFile));
@@ -77,31 +127,38 @@ export function findEscapeHatches(fileName: string, source: string): EscapeHatch
   };
   visit(sourceFile);
 
-  // Comment directives, found on comment tokens from the compiler's scanner.
-  const variant =
-    scriptKind === ts.ScriptKind.TSX ? ts.LanguageVariant.JSX : ts.LanguageVariant.Standard;
-  const scanner = ts.createScanner(ts.ScriptTarget.Latest, /* skipTrivia */ false, variant, source);
+  // Comment directives, collected from the parsed AST's token trivia — the
+  // positions come from the parser, so template substitutions, backticks in
+  // JSX text, strings and regex-looking text can never confuse the walk.
   const directives: ReadonlyArray<{ pattern: RegExp; kind: EscapeHatchKind }> = [
     { pattern: /@ts-ignore\b/g, kind: "ts-ignore" },
     { pattern: /@ts-expect-error\b/g, kind: "ts-expect-error" },
     { pattern: /@ts-nocheck\b/g, kind: "ts-nocheck" },
   ];
-  for (let token = scanner.scan(); token !== ts.SyntaxKind.EndOfFileToken; token = scanner.scan()) {
-    if (
-      token !== ts.SyntaxKind.SingleLineCommentTrivia &&
-      token !== ts.SyntaxKind.MultiLineCommentTrivia
-    ) {
-      continue;
-    }
-    const commentText = scanner.getTokenText();
-    const commentStart = scanner.getTokenPos();
+  const seenRanges = new Set<string>();
+  const recordComment = (range: ts.CommentRange): void => {
+    const id = `${range.pos}:${range.end}`;
+    if (seenRanges.has(id)) return;
+    seenRanges.add(id);
+    const commentText = source.slice(range.pos, range.end);
     for (const { pattern, kind } of directives) {
       pattern.lastIndex = 0;
       for (let m = pattern.exec(commentText); m !== null; m = pattern.exec(commentText)) {
-        add(kind, commentStart + m.index, m[0].length);
+        add(kind, range.pos + m.index, m[0].length);
       }
     }
-  }
+  };
+
+  const walkTrivia = (node: ts.Node): void => {
+    for (const range of ts.getLeadingCommentRanges(source, node.getFullStart()) ?? []) {
+      recordComment(range);
+    }
+    for (const range of ts.getTrailingCommentRanges(source, node.getEnd()) ?? []) {
+      recordComment(range);
+    }
+    ts.forEachChild(node, walkTrivia);
+  };
+  walkTrivia(sourceFile);
 
   return hatches.sort((a, b) => a.line - b.line || a.column - b.column);
 }

@@ -32,6 +32,22 @@ export interface CheckProject {
 
 const CHECK_CONFIG_REL = path.join(".lithify", "tsconfig.check.json");
 
+/** The full strictness family, written into every config Lithify generates.
+ *  The checker also enforces these in code (STRICT_OVERRIDES), so a repo
+ *  config that weakens one of them further down the chain cannot weaken a
+ *  Lithify check. */
+const STRICT_FAMILY = {
+  strict: true,
+  noImplicitAny: true,
+  strictNullChecks: true,
+  strictFunctionTypes: true,
+  strictBindCallApply: true,
+  strictPropertyInitialization: true,
+  noImplicitThis: true,
+  useUnknownInCatchVariables: true,
+  alwaysStrict: true,
+} as const;
+
 const SOURCE_GLOBS = [
   "**/*.ts",
   "**/*.tsx",
@@ -71,7 +87,7 @@ export function setupTsconfig(repoRoot: string, options: TsconfigSetupOptions = 
       target: "ES2022",
       module: moduleSetting === "Bundler" ? "ESNext" : "NodeNext",
       moduleResolution: moduleSetting,
-      strict: true,
+      ...STRICT_FAMILY,
       allowJs: true,
       noEmit: true,
       esModuleInterop: true,
@@ -107,7 +123,7 @@ export function setupTsconfig(repoRoot: string, options: TsconfigSetupOptions = 
     existingJson["extends"] !== undefined;
 
   const overrideOptions: Record<string, unknown> = {
-    strict: true,
+    ...STRICT_FAMILY,
     allowJs: true,
     noEmit: true,
     skipLibCheck: true,
