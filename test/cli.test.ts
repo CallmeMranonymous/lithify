@@ -128,9 +128,25 @@ describe("main: commands", () => {
     expect(stderr).toContain('unknown command "migrate"');
   });
 
-  it("scan prints a not-yet-implemented notice for its milestone", () => {
-    expect(main(["scan", "fixtures/demo-js"])).toBe(0);
-    expect(stdout).toContain("milestone 2");
+  it("scan works end to end on a copy of the fixture repo", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "lithify-cli-scan-"));
+    try {
+      const repo = path.join(tmp, "demo-js");
+      fs.cpSync(
+        path.resolve("fixtures/demo-js"),
+        repo,
+        { recursive: true },
+      );
+      expect(main(["scan", repo])).toBe(0);
+      expect(stdout).toContain("Scanned 18 files");
+      const scanJson = JSON.parse(
+        fs.readFileSync(path.join(repo, ".lithify", "scan.json"), "utf8"),
+      ) as { batches: Array<{ files: string[] }> };
+      expect(scanJson.batches.length).toBeGreaterThan(1);
+      expect(stdout).toContain("Wrote");
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });
 

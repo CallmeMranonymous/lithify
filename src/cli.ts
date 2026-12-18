@@ -1,8 +1,10 @@
 #!/usr/bin/env node
 
 import fs from "node:fs";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderName } from "./config.ts";
+import { formatScanSummary, persistScan, scanRepo } from "./scan/scan.ts";
 
 interface ParsedArgs {
   command: string | undefined;
@@ -94,7 +96,20 @@ export function main(argv: readonly string[]): number {
   }
 
   switch (command) {
-    case "scan":
+    case "scan": {
+      const target = positional[0];
+      if (target === undefined) {
+        process.stderr.write(`Error: scan requires a path argument.\n\n`);
+        process.stderr.write(USAGE);
+        return 1;
+      }
+      if (positional.length > 1) {
+        process.stderr.write(`Error: scan takes exactly one path argument.\n\n`);
+        process.stderr.write(USAGE);
+        return 1;
+      }
+      return runScan(target);
+    }
     case "recipe":
     case "run":
     case "replay":
@@ -116,6 +131,24 @@ export function main(argv: readonly string[]): number {
       process.stderr.write(`Error: unknown command "${command}".\n\n`);
       process.stderr.write(USAGE);
       return 1;
+  }
+}
+
+function runScan(target: string): number {
+  const repoRoot = path.resolve(target);
+  if (!fs.existsSync(repoRoot)) {
+    process.stderr.write(`Error: no such directory: ${repoRoot}\n`);
+    return 1;
+  }
+  try {
+    const result = scanRepo(repoRoot);
+    const scanFile = persistScan(result);
+    process.stdout.write(formatScanSummary(result));
+    process.stdout.write(`\nWrote ${scanFile}\n`);
+    return 0;
+  } catch (err) {
+    process.stderr.write(`Scan failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
   }
 }
 
