@@ -63,6 +63,45 @@ export type {
 } from "./scan/types.ts";
 export { detectRepoKind } from "./check/repoKind.ts";
 export type { RepoKind } from "./check/repoKind.ts";
+export { loadCheckProject, setupTsconfig } from "./check/tsconfig.ts";
+export type {
+  CheckProject,
+  ModuleSetting,
+  TsconfigSetupOptions,
+  TsconfigSetupResult,
+} from "./check/tsconfig.ts";
+export { containsJsx, planRename } from "./check/renames.ts";
+export type { RenamePlan, TargetExtension } from "./check/renames.ts";
+export { findEscapeHatches, strictnessScore } from "./check/escapeHatches.ts";
+export type { EscapeHatch, EscapeHatchKind } from "./check/escapeHatches.ts";
+export { checkFile, checkFiles } from "./check/checker.ts";
+export type { CheckResult, DiagnosticInfo } from "./check/checker.ts";
+export {
+  buildInstallArgs,
+  detectDevDependencies,
+  installDevDependencies,
+} from "./check/deps.ts";
+export type { InstallResult, InstallRunner } from "./check/deps.ts";
+export {
+  adaptTestCommand,
+  classifyTestResult,
+  detectTestCommand,
+  isNodeTestCommand,
+  parseTestSummary,
+  readTestBaseline,
+  recordTestBaseline,
+  runTestCommand,
+} from "./check/testRunner.ts";
+export type {
+  CommandRunner,
+  RunTestOptions,
+  RunnerResult,
+  TestBaseline,
+  TestRunResult,
+  TestVerdict,
+} from "./check/testRunner.ts";
+export { ensureGitExclude, LITHIFY_EXCLUDE_ENTRY } from "./check/gitExclude.ts";
+export type { GitExcludeResult } from "./check/gitExclude.ts";
 export type {
   CallLogEntry,
   CompleteRequest,
