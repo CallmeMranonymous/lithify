@@ -1,8 +1,9 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { EDIT_FORMAT_EXAMPLE } from "../apply/edits.ts";
 import type { LithifyConfig } from "../config.ts";
-import { appendCall } from "./call-log.ts";
+import { appendCall, fileFields } from "./call-log.ts";
 import { classifyModel } from "./models.ts";
 import { computeCost, estimateTokens } from "./cost.ts";
 import type { TokenUsage } from "./cost.ts";
@@ -25,6 +26,15 @@ export interface PendingRequest {
   responseFile: string;
 }
 
+/** Why a file failed, as shown to the teacher in a repair request. Persisted
+ *  so a resumed run regenerates the exact same request (same id and hash). */
+export interface FailInfo {
+  diagnostics: Array<{ file: string; line: number; column: number; code: number; message: string }>;
+  escapeHatches: Array<{ kind: string; line: number; column: number; text: string }>;
+  missingExports: string[];
+  missingDeclarations: string[];
+}
+
 /** Persisted run state, so a handoff run survives interruption and resumes
  *  without repeating finished work. */
 export interface RunState {
@@ -35,12 +45,36 @@ export interface RunState {
   coveringSet: string[];
   /** from-path -> to-path. */
   targets: Record<string, string>;
-  /** from-path -> original source (for deterministic request regeneration). */
+  /** from-path -> original source: deterministic requests, drift checks, rollback. */
   originals: Record<string, string>;
+  /** target-path -> sha256 of what Lithify wrote (drift checks, rollback). */
+  written: Record<string, string>;
   /** from-path -> repair rounds used so far. */
   attempts: Record<string, number>;
+  /** from-path -> failure details the pending repair request was built from. */
+  failing?: Record<string, FailInfo>;
   repairRound?: number;
   pending?: PendingRequest;
+}
+
+/**
+ * Clean restart after a failed step: delete the run state and move the
+ * teacher request/response files aside (so old responses are never replayed
+ * into the fresh run). Returns the archive path, if any.
+ */
+export function clearRunState(repoRoot: string): string | undefined {
+  const absRoot = path.resolve(repoRoot);
+  const stateFile = path.join(absRoot, RUN_STATE_FILE);
+  if (fs.existsSync(stateFile)) fs.rmSync(stateFile);
+  const teacherDir = path.join(absRoot, TEACHER_DIR);
+  if (!fs.existsSync(teacherDir)) return undefined;
+  const archive = path.join(
+    absRoot,
+    ".lithify",
+    `teacher.failed-${new Date().toISOString().replace(/[:.]/g, "-")}`,
+  );
+  fs.renameSync(teacherDir, archive);
+  return path.relative(absRoot, archive).split(path.sep).join("/");
 }
 
 /** Thrown when the pipeline needs the person to do teacher work. Carries
@@ -121,20 +155,32 @@ export function createHandoffTeacherChannel(
   ): string {
     const requestFile = path.join(teacherDir, `request-${String(sequence).padStart(3, "0")}.md`);
     const estimatedInputTokens = estimateTokens(request.system) + estimateTokens(request.user);
+    const ruleHelp = [
+      "",
+      "- Optionally, propose recipe rules you noticed while working:",
+      "  <lithify-recipe-rule>…one concise rule…</lithify-recipe-rule>",
+    ];
     const formatHelp =
       request.kind === "recipe"
-        ? [
-            "    - recipe: the recipe markdown itself, nothing else.",
-          ]
-        : [
-            "    - one block per migrated file, with the EXACT target path:",
-            '      <lithify-file path="src/lib/example.ts">',
-            "      …the complete file content…",
-            "      </lithify-file>",
-            "",
-            "    - optionally, propose recipe rules you noticed while working:",
-            "      <lithify-recipe-rule>…one concise rule…</lithify-recipe-rule>",
-          ];
+        ? ["- The recipe markdown itself, nothing else."]
+        : request.kind === "covering-set"
+          ? [
+              "- One block per migrated file, with the EXACT target path and the",
+              "  COMPLETE file content:",
+              '  <lithify-file path="src/lib/example.ts">',
+              "  …the complete file content…",
+              "  </lithify-file>",
+              ...ruleHelp,
+            ]
+          : [
+              "- Search/replace EDITS only — never whole files (large files are shown",
+              "  only in parts). One or more blocks per file:",
+              ...EDIT_FORMAT_EXAMPLE.split("\n").map((line) => `  ${line}`),
+              "- Each SEARCH text must appear EXACTLY ONCE in that file's current code,",
+              "  copied character for character from the code shown below. If any",
+              "  edit does not match exactly once, nothing is written.",
+              ...ruleHelp,
+            ];
 
     const content = [
       `# Lithify teacher handoff — request ${String(sequence).padStart(3, "0")} (${request.kind})`,
@@ -150,6 +196,9 @@ export function createHandoffTeacherChannel(
       `- inputHash: ${hash}`,
       `- repo: ${absRoot}`,
       `- created: ${new Date().toISOString()}`,
+      ...(request.files !== undefined && request.files.length > 0
+        ? [`- files: ${request.files.join(", ")}`]
+        : []),
       `- response file (write this one): ${responseFile}`,
       `- estimated input tokens: ~${estimatedInputTokens} (an estimated cost at API list prices is logged; it is never a real charge)`,
       "",
@@ -220,6 +269,7 @@ export function createHandoffTeacherChannel(
         return {
           text: value.body,
           files: value.files,
+          edits: value.edits,
           rules: value.rules,
           modelUsed: value.model,
         };
@@ -289,5 +339,6 @@ function logHandoffCall(
     modelClass: classifyModel(value.model),
     mode: "handoff",
     latencyMs: 0,
+    ...fileFields(request.files),
   });
 }

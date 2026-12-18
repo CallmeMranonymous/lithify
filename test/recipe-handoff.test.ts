@@ -290,7 +290,10 @@ describe("handoff teacher mode: the whole loop", () => {
     expect(await main(["recipe", repo, "--teacher", "handoff"])).toBe(60);
 
     // The person's covering response: format is fine, storage has implicit any.
-    const brokenStorage = STORAGE_TS.replace("export function store(key: string, value: unknown)", "export function store(key, value)");
+    const brokenStorage = STORAGE_TS.replace(
+      "export function store(key: string, value: unknown): void {",
+      "export function store(key, value) {",
+    );
     writeTeacherResponse(
       repo,
       [
@@ -316,19 +319,32 @@ describe("handoff teacher mode: the whole loop", () => {
     expect(state.pending.responseFile).toBe(".lithify/teacher/response-002.md");
     const repairRequest = fs.readFileSync(path.join(repo, ...state.pending.requestFile.split("/")), "utf8");
     // Only the failing file, with exact diagnostics, as delimited data.
-    expect(repairRequest).toContain('<failing-code file="src/lib/storage.ts">');
-    expect(repairRequest).not.toContain('<failing-code file="src/lib/format.ts">');
+    expect(repairRequest).toContain('<failing-code file="src/lib/storage.ts"');
+    expect(repairRequest).not.toContain('<failing-code file="src/lib/format.ts"');
     expect(repairRequest).toContain("TS7006");
+    // The response format in the request asks for edits, not whole files.
+    expect(repairRequest).toContain('<lithify-edit path="src/lib/example.ts">');
+    expect(repairRequest).toContain("<<<<<<< SEARCH");
+    expect(repairRequest).toContain("EXACTLY ONCE");
 
     // A resume with no response yet is rejected without losing anything.
     expect(await main(["resume", repo])).toBe(1);
     expect(stderr).toContain("Missing teacher response: .lithify/teacher/response-002.md");
 
-    // The person writes the fix; resume re-derives the same request (same
-    // id + hash), replays it, the check passes, and the recipe is requested.
+    // The person writes the fix as a search/replace edit; resume regenerates
+    // the same request (same id + hash), replays it, the check passes, and
+    // the recipe is requested.
     writeTeacherResponse(
       repo,
-      ['<lithify-file path="src/lib/storage.ts">', STORAGE_TS.trimEnd(), "</lithify-file>"].join("\n"),
+      [
+        '<lithify-edit path="src/lib/storage.ts">',
+        "<<<<<<< SEARCH",
+        "export function store(key, value) {",
+        "=======",
+        "export function store(key: string, value: unknown): void {",
+        ">>>>>>> REPLACE",
+        "</lithify-edit>",
+      ].join("\n"),
     );
     expect(await main(["resume", repo])).toBe(60);
     const afterRepair = readRunState(repo) as { stepPosition: string; pending: { kind: string } };

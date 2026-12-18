@@ -1,25 +1,38 @@
 import fs from "node:fs";
 import path from "node:path";
+import { applyEdits } from "../apply/edits.ts";
+import { DriftError, FileGuard } from "../apply/guard.ts";
+import type { PlannedWrite, RollbackResult } from "../apply/guard.ts";
+import { checkIntegrity, originalDeclarationText } from "../apply/integrity.ts";
 import { CheckService } from "../check/checker.ts";
-import type { CheckResult, DiagnosticInfo } from "../check/checker.ts";
+import type { DiagnosticInfo } from "../check/checker.ts";
+import { ensureGitExclude } from "../check/gitExclude.ts";
 import { planRename } from "../check/renames.ts";
-import type { EscapeHatch } from "../check/escapeHatches.ts";
+import { compareRuntime } from "../check/runtimeEquivalence.ts";
+import type { RuntimeCheck } from "../check/runtimeEquivalence.ts";
 import { CONFIG_FILE_NAME, loadConfig } from "../config.ts";
 import type { LithifyConfig } from "../config.ts";
 import { estimateTokens } from "../providers/cost.ts";
-import type { RunState } from "../providers/handoff.ts";
+import { TeacherHandoffInterrupt, clearRunState } from "../providers/handoff.ts";
+import type { FailInfo, RunState } from "../providers/handoff.ts";
 import { createMockProvider } from "../providers/mock.ts";
-import { createApiTeacherChannel } from "../providers/teacher.ts";
-import type { TeacherChannel, TeacherReply } from "../providers/teacher.ts";
+import { createApiTeacherChannel, scaledMaxTokens } from "../providers/teacher.ts";
+import type { TeacherChannel, TeacherReply, TeacherRequest } from "../providers/teacher.ts";
 import { analyzeSource } from "../scan/patterns.ts";
 import { coveringSystemPrompt, coveringUserPrompt } from "../prompts/migrate.ts";
-import type { CoveringFileInput } from "../prompts/migrate.ts";
 import { repairSystemPrompt, repairUserPrompt } from "../prompts/repair.ts";
 import type { RepairFileInput } from "../prompts/repair.ts";
 import { recipeSystemPrompt, recipeUserPrompt } from "../prompts/recipe.ts";
 import type { MigrationPair } from "../prompts/recipe.ts";
 import { scanRepo } from "../scan/scan.ts";
 import { selectCoveringSet } from "./covering.ts";
+
+/** Lithify's own diagnostic codes for non-compiler failures. */
+export const LITHIFY_DIAG = {
+  missingDeclarations: 9002,
+  editFailed: 9003,
+  noFileBlock: 9004,
+} as const;
 
 export interface RecipeFileOutcome {
   from: string;
@@ -28,9 +41,9 @@ export interface RecipeFileOutcome {
   attempts: number;
   passed: boolean;
   diagnostics: DiagnosticInfo[];
-  escapeHatches: EscapeHatch[];
-  /** Set when the file cannot be migrated at all (e.g. JSX in .mjs). */
-  needsHuman?: string;
+  escapeHatches: FailInfo["escapeHatches"];
+  /** Behaviour check (report only): types stripped vs the original. */
+  runtime?: RuntimeCheck;
 }
 
 export interface RecipeStepResult {
@@ -51,24 +64,39 @@ export interface RecipeStepOptions {
   config?: LithifyConfig;
 }
 
+/** The step failed; originals were restored and generated files removed. */
+export class RecipeStepFailure extends Error {
+  override name = "RecipeStepFailure";
+  constructor(message: string, readonly rollback: RollbackResult) {
+    super(message);
+  }
+}
+
 /** The handoff channel's state capabilities (compile-time only). */
 interface HandoffChannel extends TeacherChannel {
   readState(): RunState | undefined;
   writeState(state: RunState): void;
 }
 
+const RUNTIME_CHECK_FILE = "runtime-check.json";
+
 /**
  * The recipe step (teacher, once per repo), grouped for handoff mode:
  *
  * 1. Scan, then pick the covering set (2–3 files, never tests).
- * 2. ONE teacher request migrates all covering files; each must pass the
- *    strict checker, with up to `maxRepairAttempts` grouped repair rounds
- *    (all failing files in one request, with exact diagnostics).
+ * 2. ONE teacher request migrates all covering files (full files). Every
+ *    model-written file must keep all exports and top-level declarations of
+ *    the original (PropTypes code excepted) and pass the strict checker.
+ *    Failures go to grouped repair rounds (all failing files in one request,
+ *    search/replace edits only), up to `maxRepairAttempts`.
  * 3. ONE teacher request writes recipe.md from the actual migrations.
+ * 4. Behaviour check (report only): stripped types vs original, per file.
  *
- * In handoff mode every request is replayable from `.lithify/run-state.json`
- * + `.lithify/teacher/response-NNN.md`, so an interrupted run resumes without
- * repeating finished work.
+ * Safety: every write/delete is guarded against outside changes (DriftError:
+ * nothing changed); on failure the originals are restored, generated files
+ * removed and the run state cleared for a clean restart. Waiting for a
+ * handoff is not a failure. `.lithify/` is kept out of git via
+ * .git/info/exclude.
  */
 export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions = {}): Promise<RecipeStepResult> {
   const absRoot = path.resolve(repoRoot);
@@ -76,165 +104,175 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
     options.config ??
     loadConfig({ dir: fs.existsSync(path.join(absRoot, CONFIG_FILE_NAME)) ? absRoot : process.cwd() });
   const teacher = options.teacher ?? createApiTeacherChannel(createMockProvider(config));
-  const isHandoff = teacher.mode === "handoff";
+  const handoff = teacher.mode === "handoff" ? (teacher as HandoffChannel) : undefined;
 
-  // ---- Resume or initialise the handoff run state ----
-  let state: RunState | undefined;
-  if (isHandoff) {
-    const channel = teacher as HandoffChannel;
-    state = channel.readState();
-    if (state !== undefined && state.phase !== "recipe") {
-      throw new Error(`Run state belongs to a different phase (${state.phase}); nothing to resume here.`);
-    }
-    if (state?.stepPosition === "done") {
-      // Idempotent rerun: report what already happened.
-      return resultFromDoneState(absRoot, state);
+  ensureGitExclude(absRoot);
+
+  let state = handoff?.readState();
+  if (state !== undefined && state.phase !== "recipe") {
+    throw new Error(`Run state belongs to a different phase (${state.phase}); nothing to resume here.`);
+  }
+  if (state?.stepPosition === "done") return resultFromDoneState(absRoot, state);
+
+  // ---- Initialise (fresh) or restore (resume) ----
+  let coveringSet: string[];
+  let targets: Record<string, string>;
+  let originals: Record<string, string>;
+  let attempts: Record<string, number>;
+  if (state !== undefined) {
+    ({ coveringSet, targets, originals, attempts } = state);
+  } else {
+    const scan = scanRepo(absRoot, { migrateTests: config.migrateTests });
+    coveringSet = [...(options.coveringSet ?? selectCoveringSet(scan.files))].sort();
+    if (coveringSet.length === 0) throw new Error("No files to build a covering set from: nothing to migrate.");
+    targets = {};
+    originals = {};
+    attempts = {};
+    for (const from of coveringSet) {
+      const abs = path.join(absRoot, ...from.split("/"));
+      if (!fs.existsSync(abs)) throw new Error(`Covering-set file ${from} does not exist.`);
+      const source = fs.readFileSync(abs, "utf8");
+      const rename = planRename(from, source);
+      if (!rename.ok) throw new Error(`Covering-set file cannot be migrated: ${rename.message}`);
+      originals[from] = source;
+      targets[from] = rename.to;
     }
   }
 
+  const guard = new FileGuard(absRoot, originals, state?.written ?? {});
+  if (handoff !== undefined && state === undefined) {
+    state = {
+      phase: "recipe",
+      stepPosition: "covering",
+      teacherMode: "handoff",
+      startedAt: new Date().toISOString(),
+      coveringSet,
+      targets,
+      originals,
+      written: {},
+      attempts,
+    };
+    handoff.writeState(state);
+  }
+  const saveState = (): void => {
+    if (handoff === undefined || state === undefined) return;
+    state.attempts = attempts;
+    state.written = guard.writtenHashes();
+    handoff.writeState(state);
+  };
+
   const checker = new CheckService(absRoot);
   try {
-    let coveringSet: string[];
-    let targets: Record<string, string>;
-    let originals: Record<string, string>;
-    let attemptsByFile: Record<string, number>;
+    const failing = new Map<string, FailInfo>();
 
-    if (state !== undefined) {
-      coveringSet = state.coveringSet;
-      targets = state.targets;
-      originals = state.originals;
-      attemptsByFile = state.attempts;
-    } else {
-      const scan = scanRepo(absRoot, { migrateTests: config.migrateTests });
-      coveringSet = [...(options.coveringSet ?? selectCoveringSet(scan.files))].sort();
-      if (coveringSet.length === 0) {
-        throw new Error("No files to build a covering set from: nothing to migrate.");
-      }
-      targets = {};
-      originals = {};
-      attemptsByFile = {};
-      for (const relPath of coveringSet) {
-        const abs = path.join(absRoot, ...relPath.split("/"));
-        if (!fs.existsSync(abs)) {
-          throw new Error(`Covering-set file ${relPath} does not exist.`);
-        }
-        const source = fs.readFileSync(abs, "utf8");
-        const rename = planRename(relPath, source);
-        if (!rename.ok) {
-          throw new Error(`Covering-set file cannot be migrated: ${rename.message}`);
-        }
-        originals[relPath] = source;
-        targets[relPath] = rename.to;
-      }
-      if (isHandoff) {
-        const channel = teacher as HandoffChannel;
-        state = {
-          phase: "recipe",
-          stepPosition: "covering",
-          teacherMode: "handoff",
-          startedAt: new Date().toISOString(),
-          coveringSet,
-          targets,
-          originals,
-          attempts: attemptsByFile,
+    /** Integrity vs the original, then the strict check. */
+    const evaluate = (from: string): FailInfo | undefined => {
+      const target = targets[from]!;
+      const targetAbs = path.join(absRoot, ...target.split("/"));
+      if (!fs.existsSync(targetAbs)) {
+        return {
+          diagnostics: [diag(target, LITHIFY_DIAG.noFileBlock, `${target} was not produced.`)],
+          escapeHatches: [],
+          missingExports: [],
+          missingDeclarations: [],
         };
-        channel.writeState(state);
       }
-    }
-
-    const saveState = (): void => {
-      if (state === undefined) return;
-      const channel = teacher as HandoffChannel;
-      state.attempts = attemptsByFile;
-      channel.writeState(state);
+      const content = fs.readFileSync(targetAbs, "utf8");
+      const integrity = checkIntegrity(from, originals[from]!, target, content);
+      const check = checker.checkFiles([target]);
+      if (integrity.ok && check.ok) return undefined;
+      const diagnostics: DiagnosticInfo[] = [];
+      if (!integrity.ok) {
+        diagnostics.push(
+          diag(
+            target,
+            LITHIFY_DIAG.missingDeclarations,
+            `Missing compared with the original: ${describeMissing(integrity.missingExports, integrity.missingDeclarations)}.`,
+          ),
+        );
+      }
+      diagnostics.push(...check.diagnostics);
+      return {
+        diagnostics,
+        escapeHatches: check.escapeHatches.map((h) => ({ kind: h.kind, line: h.line, column: h.column, text: h.text })),
+        missingExports: integrity.missingExports,
+        missingDeclarations: integrity.missingDeclarations,
+      };
     };
 
     // ---- Covering set + grouped repair rounds ----
-    const outcomes = new Map<string, { diagnostics: DiagnosticInfo[]; hatches: EscapeHatch[] }>();
     if (state === undefined || state.stepPosition !== "recipe") {
       let failed: Set<string>;
       if (state === undefined || state.stepPosition === "covering") {
         failed = new Set(coveringSet);
       } else {
-        // Resumed mid-repair: re-derive which files still fail — and their
-        // exact diagnostics — from disk, so the regenerated repair request is
-        // byte-identical to the pending one (same id and inputHash).
-        failed = rederiveFailures(checker, targets, coveringSet, outcomes);
+        // Resumed mid-repair: use the failures the pending request was built
+        // from, so the regenerated request matches it byte for byte.
+        failed = new Set(Object.keys(state.failing ?? {}));
+        for (const [from, info] of Object.entries(state.failing ?? {})) failing.set(from, info);
       }
 
       const maxRounds = 1 + Math.max(0, config.maxRepairAttempts);
-      // state.repairRound is the round whose request is pending; resuming
-      // re-issues (and replays) that same round rather than skipping past it.
       let round = Math.max(0, (state?.repairRound ?? 1) - 1);
 
       while (failed.size > 0 && round < maxRounds) {
         round += 1;
-        const request =
-          round === 1
-            ? {
-                kind: "covering-set" as const,
-                system: coveringSystemPrompt(),
-                user: coveringUserPrompt(
-                  coveringSet
-                    .filter((p) => round === 1 || failed.has(p))
-                    .map((p) => ({
-                      path: p,
-                      source: originals[p]!,
-                      target: targets[p]!,
-                    })) satisfies CoveringFileInput[],
-                ),
-                maxTokens: 8000,
-                expectedFiles: [...failed].map((p) => targets[p]!),
-              }
-            : {
-                kind: "covering-repair" as const,
-                system: repairSystemPrompt(),
-                user: repairUserPrompt(
-                  [...failed].map((p) => ({
-                    path: targets[p]!,
-                    source: fs.readFileSync(path.join(absRoot, ...targets[p]!.split("/")), "utf8"),
-                    diagnostics: outcomes.get(p)?.diagnostics ?? [],
-                  })) satisfies RepairFileInput[],
-                ),
-                maxTokens: 8000,
-                expectedFiles: [...failed].map((p) => targets[p]!),
-              };
+        const failedList = coveringSet.filter((p) => failed.has(p));
+        const request = round === 1
+          ? coveringRequest(failedList, originals, targets)
+          : repairRequest(failedList, originals, targets, failing, guard);
+
         if (state !== undefined) {
           state.stepPosition = round === 1 ? "covering" : "covering-repair";
           state.repairRound = round;
+          state.failing = Object.fromEntries(failedList.map((p) => [p, failing.get(p)!]).filter(([, v]) => v !== undefined));
         }
         saveState();
         const reply = await teacher.ask(request);
-        applyReply(absRoot, targets, failed, reply);
+
+        // Candidate contents: full files (round 1) or edits (repairs).
+        const problems = new Map<string, DiagnosticInfo[]>();
+        const candidates = round === 1
+          ? fileCandidates(reply, failedList, targets, problems)
+          : editCandidates(reply, failedList, targets, guard, problems);
+
+        // Drift check for EVERYTHING first; then write. Nothing on drift.
+        const planned: PlannedWrite[] = [...candidates.keys()].map((from) => ({ from, target: targets[from]! }));
+        guard.verify(planned);
+        for (const [from, content] of candidates) guard.write(from, targets[from]!, content);
 
         const nextFailed = new Set<string>();
-        for (const p of failed) {
-          const check = checker.checkFiles([targets[p]!]);
-          if (check.ok) {
-            attemptsByFile[p] = round;
-          } else {
-            attemptsByFile[p] = round;
-            outcomes.set(p, { diagnostics: check.diagnostics, hatches: check.escapeHatches });
-            nextFailed.add(p);
+        for (const from of failedList) {
+          attempts[from] = round;
+          const info = evaluate(from);
+          const extra = problems.get(from) ?? [];
+          if (info === undefined && extra.length === 0) {
+            failing.delete(from);
+            continue;
           }
+          failing.set(from, {
+            diagnostics: [...extra, ...(info?.diagnostics ?? [])],
+            escapeHatches: info?.escapeHatches ?? [],
+            missingExports: info?.missingExports ?? [],
+            missingDeclarations: info?.missingDeclarations ?? [],
+          });
+          nextFailed.add(from);
         }
         failed = nextFailed;
       }
 
       if (failed.size > 0) {
-        if (state !== undefined) {
-          // Leave the state mid-step so a fresh `lithify recipe` can restart;
-          // the covering files never passed, so nothing is considered done.
-          saveState();
-        }
+        const details = [...failed]
+          .map((from) => `  ${targets[from]}: ${failing.get(from)?.diagnostics[0]?.message ?? "failed"}`)
+          .join("\n");
         throw new Error(
-          `Covering-set files did not pass the strict checker after ${maxRounds} round(s): ${[...failed].join(", ")}. ` +
-            "The recipe is not written when the teacher's own migrations fail.",
+          `Covering-set files did not pass after ${maxRounds} round(s):\n${details}`,
         );
       }
       if (state !== undefined) {
         state.stepPosition = "recipe";
         delete state.repairRound;
+        delete state.failing;
         delete state.pending;
       }
       saveState();
@@ -244,28 +282,20 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
     const pairs: MigrationPair[] = coveringSet.map((p) => ({
       path: p,
       before: originals[p]!,
-      after: fs.readFileSync(path.join(absRoot, ...targets[p]!.split("/")), "utf8"),
+      after: guard.readTarget(targets[p]!),
     }));
-    const patterns = [
-      ...new Set(coveringSet.flatMap((p) => analyzeSource(p, originals[p]!).patterns)),
-    ].sort();
-
-    let recipeText = (await teacher.ask({
-      kind: "recipe",
-      system: recipeSystemPrompt(),
-      user: recipeUserPrompt({ pairs, patterns, tokenBudget: config.recipeTokenBudget }),
-      maxTokens: 8000,
-    })).text;
+    const patterns = [...new Set(coveringSet.flatMap((p) => analyzeSource(p, originals[p]!).patterns))].sort();
+    const recipeUser = recipeUserPrompt({ pairs, patterns, tokenBudget: config.recipeTokenBudget });
+    let recipeText = (await teacher.ask(recipeRequest(recipeUser))).text;
     let tokenEstimate = estimateTokens(recipeText);
     if (tokenEstimate > config.recipeTokenBudget) {
-      recipeText = (await teacher.ask({
-        kind: "recipe",
-        system: recipeSystemPrompt(),
-        user:
-          recipeUserPrompt({ pairs, patterns, tokenBudget: config.recipeTokenBudget }) +
-          `\n\nYour previous attempt was ~${tokenEstimate} tokens, over budget. Rewrite it shorter, keeping every rule.`,
-        maxTokens: 8000,
-      })).text;
+      recipeText = (
+        await teacher.ask(
+          recipeRequest(
+            `${recipeUser}\n\nYour previous attempt was ~${tokenEstimate} tokens, over budget. Rewrite it shorter, keeping every rule.`,
+          ),
+        )
+      ).text;
       tokenEstimate = estimateTokens(recipeText);
     }
 
@@ -277,6 +307,12 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
     const recipePath = path.join(lithifyDir, "recipe.md");
     fs.writeFileSync(recipePath, withNewline, "utf8");
 
+    // ---- Behaviour check: report, never block ----
+    const runtime = coveringSet.map((from) =>
+      compareRuntime(from, originals[from]!, targets[from]!, guard.readTarget(targets[from]!)),
+    );
+    recordRuntimeChecks(lithifyDir, runtime);
+
     if (state !== undefined) {
       state.stepPosition = "done";
       delete state.pending;
@@ -286,57 +322,184 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
     return {
       repoRoot: absRoot,
       coveringSet,
-      files: coveringSet.map((p) => ({
-        from: p,
-        to: targets[p]!,
-        attempts: attemptsByFile[p] ?? 1,
+      files: coveringSet.map((from, i) => ({
+        from,
+        to: targets[from]!,
+        attempts: attempts[from] ?? 1,
         passed: true,
-        diagnostics: outcomes.get(p)?.diagnostics ?? [],
-        escapeHatches: outcomes.get(p)?.hatches ?? [],
+        diagnostics: [],
+        escapeHatches: [],
+        runtime: runtime[i]!,
       })),
       recipePath,
       recipeVersion: version,
       recipeText,
       recipeTokenEstimate: tokenEstimate,
     };
+  } catch (err) {
+    // Waiting for a handoff is not a failure: keep everything as it is.
+    if (err instanceof TeacherHandoffInterrupt) throw err;
+    // Outside changes: stop and change nothing (the run can be resumed once
+    // the files are restored).
+    if (err instanceof DriftError) throw err;
+    const rollback = guard.rollback();
+    const archived = clearRunState(absRoot);
+    const message = err instanceof Error ? err.message : String(err);
+    throw new RecipeStepFailure(
+      [
+        message,
+        `Rolled back: restored ${rollback.restored.length} original file(s), removed ${rollback.removed.length} generated file(s).`,
+        ...(rollback.skipped.length > 0 ? [`Left untouched (changed outside Lithify): ${rollback.skipped.join("; ")}`] : []),
+        ...(archived !== undefined ? [`Teacher files moved to ${archived}.`] : []),
+        "You can rerun the step from a clean state.",
+      ].join("\n"),
+      rollback,
+    );
   } finally {
     checker.dispose();
   }
 }
 
-function applyReply(
-  absRoot: string,
+function coveringRequest(
+  failedList: readonly string[],
+  originals: Record<string, string>,
   targets: Record<string, string>,
-  failed: ReadonlySet<string>,
-  reply: TeacherReply,
-): void {
-  for (const from of failed) {
-    const target = targets[from]!;
-    const block = reply.files.find((f) => f.path === target) ?? reply.files.find((f) => f.path === from);
-    if (block === undefined) continue; // missing block: the check will fail it
-    const targetAbs = path.join(absRoot, ...target.split("/"));
-    fs.mkdirSync(path.dirname(targetAbs), { recursive: true });
-    fs.writeFileSync(targetAbs, block.content, "utf8");
-    const fromAbs = path.join(absRoot, ...from.split("/"));
-    if (from !== target && fs.existsSync(fromAbs)) fs.rmSync(fromAbs);
-  }
+): TeacherRequest {
+  const system = coveringSystemPrompt();
+  const user = coveringUserPrompt(
+    failedList.map((p) => ({ path: p, source: originals[p]!, target: targets[p]! })),
+  );
+  return {
+    kind: "covering-set",
+    system,
+    user,
+    maxTokens: scaledMaxTokens(system + user),
+    files: failedList.map((p) => targets[p]!),
+  };
 }
 
-function rederiveFailures(
-  checker: CheckService,
+function repairRequest(
+  failedList: readonly string[],
+  originals: Record<string, string>,
   targets: Record<string, string>,
-  coveringSet: readonly string[],
-  outcomes: Map<string, { diagnostics: DiagnosticInfo[]; hatches: EscapeHatch[] }>,
-): Set<string> {
-  const failed = new Set<string>();
-  for (const p of coveringSet) {
-    const check = checker.checkFiles([targets[p]!]);
-    if (!check.ok) {
-      failed.add(p);
-      outcomes.set(p, { diagnostics: check.diagnostics, hatches: check.escapeHatches });
+  failing: ReadonlyMap<string, FailInfo>,
+  guard: FileGuard,
+): TeacherRequest {
+  const inputs: RepairFileInput[] = failedList.map((from) => {
+    const target = targets[from]!;
+    const info = failing.get(from);
+    const missing = [...(info?.missingExports ?? []), ...(info?.missingDeclarations ?? [])];
+    // A target that was never produced has no code to show; drift throws.
+    const source = guard.readTargetIfProduced(target) ?? "";
+    return {
+      path: target,
+      source,
+      diagnostics: info?.diagnostics ?? [],
+      escapeHatches: info?.escapeHatches ?? [],
+      missingExports: info?.missingExports ?? [],
+      missingDeclarations: info?.missingDeclarations ?? [],
+      originalDeclarations: originalDeclarationText(from, originals[from]!, missing),
+    };
+  });
+  const system = repairSystemPrompt();
+  const user = repairUserPrompt(inputs);
+  return {
+    kind: "covering-repair",
+    system,
+    user,
+    maxTokens: scaledMaxTokens(system + user),
+    files: failedList.map((p) => targets[p]!),
+  };
+}
+
+function recipeRequest(user: string): TeacherRequest {
+  const system = recipeSystemPrompt();
+  return {
+    kind: "recipe",
+    system,
+    user,
+    maxTokens: scaledMaxTokens(system + user),
+    files: [".lithify/recipe.md"],
+  };
+}
+
+/** Round 1: one complete file block per failed file. */
+function fileCandidates(
+  reply: TeacherReply,
+  failedList: readonly string[],
+  targets: Record<string, string>,
+  problems: Map<string, DiagnosticInfo[]>,
+): Map<string, string> {
+  const candidates = new Map<string, string>();
+  for (const from of failedList) {
+    const target = targets[from]!;
+    const block = reply.files.find((f) => f.path === target) ?? reply.files.find((f) => f.path === from);
+    if (block === undefined) {
+      problems.set(from, [diag(target, LITHIFY_DIAG.noFileBlock, `The reply had no <lithify-file path="${target}"> block.`)]);
+    } else {
+      candidates.set(from, block.content);
     }
   }
-  return failed;
+  return candidates;
+}
+
+/** Repairs: search/replace edits; any failing edit means nothing is written. */
+function editCandidates(
+  reply: TeacherReply,
+  failedList: readonly string[],
+  targets: Record<string, string>,
+  guard: FileGuard,
+  problems: Map<string, DiagnosticInfo[]>,
+): Map<string, string> {
+  const fromByTarget = new Map(failedList.map((from) => [targets[from]!, from]));
+  const current = new Map<string, string>();
+  for (const [target] of fromByTarget) {
+    const content = guard.readTargetIfProduced(target); // drift throws
+    if (content !== undefined) current.set(target, content);
+  }
+
+  const result = applyEdits(current, reply.edits);
+  if (!result.ok) {
+    for (const error of result.errors) {
+      const from = fromByTarget.get(error.path);
+      const key = from ?? failedList[0]!;
+      const list = problems.get(key) ?? [];
+      list.push(diag(error.path, LITHIFY_DIAG.editFailed, `${error.message}; no edits were written.`));
+      problems.set(key, list);
+    }
+    return new Map();
+  }
+  const candidates = new Map<string, string>();
+  for (const [target, content] of result.contents) {
+    const from = fromByTarget.get(target);
+    if (from !== undefined) candidates.set(from, content);
+  }
+  return candidates;
+}
+
+function recordRuntimeChecks(lithifyDir: string, checks: readonly RuntimeCheck[]): void {
+  const file = path.join(lithifyDir, RUNTIME_CHECK_FILE);
+  let existing: Record<string, RuntimeCheck> = {};
+  if (fs.existsSync(file)) {
+    try {
+      existing = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, RuntimeCheck>;
+    } catch {
+      existing = {};
+    }
+  }
+  for (const check of checks) existing[check.from] = check;
+  fs.writeFileSync(file, JSON.stringify(existing, null, 2) + "\n", "utf8");
+}
+
+function describeMissing(exports: readonly string[], declarations: readonly string[]): string {
+  const parts: string[] = [];
+  if (exports.length > 0) parts.push(`exports ${exports.join(", ")}`);
+  if (declarations.length > 0) parts.push(`top-level declarations ${declarations.join(", ")}`);
+  return parts.join("; ");
+}
+
+function diag(file: string, code: number, message: string): DiagnosticInfo {
+  return { file, line: 0, column: 0, code, message };
 }
 
 function resultFromDoneState(absRoot: string, state: RunState): RecipeStepResult {

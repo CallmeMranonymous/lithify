@@ -40,6 +40,12 @@ export class CreditError extends Error {
   override name = "CreditError";
 }
 
+/** The model stopped because it hit max_tokens (finish_reason "length" /
+ *  stop_reason "max_tokens"). The reply is incomplete and is never written. */
+export class TruncatedResponseError extends Error {
+  override name = "TruncatedResponseError";
+}
+
 export interface HttpOptions {
   fetchImpl?: FetchLike | undefined;
   timeoutMs?: number;

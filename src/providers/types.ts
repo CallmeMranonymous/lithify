@@ -10,6 +10,8 @@ export interface CompleteRequest {
   system: string;
   messages: Msg[];
   maxTokens: number;
+  /** Target-repo files this call is for (logged in calls.jsonl). */
+  files?: readonly string[];
 }
 
 export interface CompleteResponse {

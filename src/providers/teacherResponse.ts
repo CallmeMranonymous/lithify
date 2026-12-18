@@ -1,5 +1,7 @@
-/** Parsing of handoff teacher response files (and the file blocks inside
- *  teacher replies generally). */
+/** Parsing of handoff teacher response files (and the file/edit blocks
+ *  inside teacher replies generally). */
+import { parseEdits } from "../apply/edits.ts";
+import type { SearchReplaceEdit } from "../apply/edits.ts";
 
 export interface TeacherFileBlock {
   /** Path exactly as requested (the migration target, e.g. src/lib/math.ts). */
@@ -12,9 +14,10 @@ export interface ParsedTeacherResponse {
   inputHash: string;
   /** Model name as reported by the person who did the work. */
   model: string;
-  /** The body after the header: recipe text, and/or file blocks. */
+  /** The body after the header: recipe text, and/or file/edit blocks. */
   body: string;
   files: TeacherFileBlock[];
+  edits: SearchReplaceEdit[];
   rules: string[];
 }
 
@@ -55,7 +58,7 @@ export function parseTeacherResponse(text: string): ParseTeacherResponseResult {
   }
 
   const body = text.slice((header.index ?? 0) + header[0].length).trim();
-  const { files, rules } = parseTeacherBlocks(body);
+  const { files, edits, rules } = parseTeacherBlocks(body);
   return {
     ok: true,
     value: {
@@ -64,6 +67,7 @@ export function parseTeacherResponse(text: string): ParseTeacherResponseResult {
       model: fields["model"],
       body,
       files,
+      edits,
       rules,
     },
   };
@@ -72,9 +76,14 @@ export function parseTeacherResponse(text: string): ParseTeacherResponseResult {
 const FILE_BLOCK_RE = /<lithify-file path="([^"]+)">\r?\n?([\s\S]*?)\r?\n?<\/lithify-file>/g;
 const RULE_BLOCK_RE = /<lithify-recipe-rule>\r?\n?([\s\S]*?)\r?\n?<\/lithify-recipe-rule>/g;
 
-/** Parse `<lithify-file path="…">` and `<lithify-recipe-rule>` blocks from a
- *  teacher reply body. Code fences inside blocks are stripped. */
-export function parseTeacherBlocks(body: string): { files: TeacherFileBlock[]; rules: string[] } {
+/** Parse `<lithify-file path="…">`, `<lithify-edit path="…">` and
+ *  `<lithify-recipe-rule>` blocks from a teacher reply body. Code fences
+ *  inside file blocks are stripped. */
+export function parseTeacherBlocks(body: string): {
+  files: TeacherFileBlock[];
+  edits: SearchReplaceEdit[];
+  rules: string[];
+} {
   const files: TeacherFileBlock[] = [];
   for (const match of body.matchAll(FILE_BLOCK_RE)) {
     const content = stripCodeFence((match[2] ?? "").trim());
@@ -87,7 +96,7 @@ export function parseTeacherBlocks(body: string): { files: TeacherFileBlock[]; r
     const rule = (match[1] ?? "").trim();
     if (rule !== "") rules.push(rule);
   }
-  return { files, rules };
+  return { files, edits: parseEdits(body), rules };
 }
 
 /** Models love wrapping output in ``` fences despite instructions. */

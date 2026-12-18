@@ -1,26 +1,29 @@
+import type { SearchReplaceEdit } from "../apply/edits.ts";
+import { estimateTokens } from "./cost.ts";
 import type { ModelProvider } from "./types.ts";
 import { parseTeacherBlocks, stripCodeFence } from "./teacherResponse.ts";
 import type { TeacherFileBlock } from "./teacherResponse.ts";
 
 export type TeacherRequestKind =
-  | "covering-set" // all covering-set migrations in one request
-  | "covering-repair" // all still-failing covering files in one request
+  | "covering-set" // all covering-set migrations in one request (full files)
+  | "covering-repair" // all still-failing covering files in one request (edits)
   | "recipe" // the recipe itself (plain-text reply)
-  | "batch-repair"; // all failed files of a batch + proposed rules (milestone 6)
+  | "batch-repair"; // all failed files of a batch + proposed rules (edits)
 
 export interface TeacherRequest {
   kind: TeacherRequestKind;
   system: string;
   user: string;
   maxTokens: number;
-  /** Migration targets the response should contain, when file-based. */
-  expectedFiles?: readonly string[];
+  /** Target paths this request produces or edits (logged in calls.jsonl). */
+  files?: readonly string[];
 }
 
 export interface TeacherReply {
   /** The body text (the recipe, for recipe requests). */
   text: string;
   files: TeacherFileBlock[];
+  edits: SearchReplaceEdit[];
   rules: string[];
   modelUsed: string;
 }
@@ -35,6 +38,23 @@ export interface TeacherChannel {
   ask(request: TeacherRequest): Promise<TeacherReply>;
 }
 
+/** Room for reasoning tokens, on top of the expected visible output. */
+export const REASONING_ALLOWANCE_TOKENS = 8_192;
+export const MIN_MAX_TOKENS = 4_096;
+export const MAX_MAX_TOKENS = 64_000;
+
+/**
+ * maxTokens scaled to the request: the visible output is expected to be up to
+ * ~1.5x the input (migrated files are the input plus types), plus a reasoning
+ * allowance, clamped to sane bounds. A reply cut off at this limit is never
+ * written (see TruncatedResponseError).
+ */
+export function scaledMaxTokens(promptText: string): number {
+  const input = estimateTokens(promptText);
+  const wanted = Math.ceil(input * 1.5) + REASONING_ALLOWANCE_TOKENS;
+  return Math.min(MAX_MAX_TOKENS, Math.max(MIN_MAX_TOKENS, wanted));
+}
+
 /** Teacher through the configured model provider (normal API mode). */
 export function createApiTeacherChannel(provider: ModelProvider): TeacherChannel {
   return {
@@ -45,19 +65,19 @@ export function createApiTeacherChannel(provider: ModelProvider): TeacherChannel
         system: request.system,
         messages: [{ role: "user", content: request.user }],
         maxTokens: request.maxTokens,
+        ...(request.files !== undefined ? { files: request.files } : {}),
       });
-      const { files, rules } = parseTeacherBlocks(response.text);
-      // Leniency for single-file requests: a bare file body without blocks.
+      const { files, edits, rules } = parseTeacherBlocks(response.text);
+      // Leniency for a single-file migration: a bare file body without blocks.
       if (
+        request.kind === "covering-set" &&
         files.length === 0 &&
-        rules.length === 0 &&
-        request.expectedFiles !== undefined &&
-        request.expectedFiles.length === 1
+        request.files !== undefined &&
+        request.files.length === 1
       ) {
-        const content = stripCodeFence(response.text);
-        files.push({ path: request.expectedFiles[0]!, content });
+        files.push({ path: request.files[0]!, content: stripCodeFence(response.text) + "\n" });
       }
-      return { text: stripCodeFence(response.text), files, rules, modelUsed: response.modelUsed };
+      return { text: stripCodeFence(response.text), files, edits, rules, modelUsed: response.modelUsed };
     },
   };
 }

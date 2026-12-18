@@ -145,6 +145,26 @@ const RECIPE_TEXT = "# Recipe\n\n1. Type every function parameter and return val
 
 // ---- Scripted mock provider ----------------------------------------------
 
+const MATH_REPAIR_EDITS = [
+  '<lithify-edit path="src/lib/math.ts">',
+  "<<<<<<< SEARCH",
+  "export function clamp(value, min, max) {",
+  "=======",
+  "export function clamp(value: number, min: number, max: number): number {",
+  ">>>>>>> REPLACE",
+  "<<<<<<< SEARCH",
+  "export function sum(numbers) {",
+  "=======",
+  "export function sum(numbers: number[]): number {",
+  ">>>>>>> REPLACE",
+  "<<<<<<< SEARCH",
+  "export function average(numbers) {",
+  "=======",
+  "export function average(numbers: number[]): number {",
+  ">>>>>>> REPLACE",
+  "</lithify-edit>",
+].join("\n");
+
 function fileBlock(path: string, content: string): string {
   return `<lithify-file path="${path}">\n${content.trimEnd()}\n</lithify-file>`;
 }
@@ -171,7 +191,8 @@ function scriptedProvider(captured: CompleteRequest[]) {
         return [fileBlock("src/lib/math.ts", MATH_BUGGY), fileBlock("src/lib/format.ts", FORMAT_TS)].join("\n\n");
       }
       if (system.includes("repairing failed TypeScript migrations")) {
-        if (user.includes("src/lib/math.ts")) return fileBlock("src/lib/math.ts", MATH_TS);
+        // Repairs are search/replace edits, never whole files.
+        if (user.includes("src/lib/math.ts")) return MATH_REPAIR_EDITS;
       }
       return undefined;
     },
@@ -272,7 +293,7 @@ describe("runRecipeStep with the mock provider (on a temp copy, never the fixtur
     // The repair prompt carried the exact diagnostics and failing regions.
     const repair = captured.find((r) => r.system.includes("repairing failed TypeScript migrations"))!;
     expect(repair.messages[0]!.content).toContain("TS7006");
-    expect(repair.messages[0]!.content).toContain('<failing-code file="src/lib/math.ts">');
+    expect(repair.messages[0]!.content).toContain('<failing-code file="src/lib/math.ts" lines="1-17">');
 
     // The recipe prompt carried the real before/after migrations, as data.
     const recipePrompt = captured.find((r) => r.messages[0]?.content.includes("Write recipe.md"))!;
@@ -289,7 +310,7 @@ describe("runRecipeStep with the mock provider (on a temp copy, never the fixtur
     expect(fs.existsSync(path.join(repo, ".lithify", "recipe.v2.md"))).toBe(true);
   });
 
-  it("refuses to write a recipe when a covering-set file does not pass", async () => {
+  it("refuses to write a recipe when a covering-set file does not pass, and rolls back", async () => {
     const repo = copyFixture();
     const badProvider = createMockProvider(DEFAULT_CONFIG, {
       respond: () => "export function nope(: {\n", // never valid TypeScript
@@ -299,8 +320,10 @@ describe("runRecipeStep with the mock provider (on a temp copy, never the fixtur
         teacher: createApiTeacherChannel(badProvider),
         coveringSet: ["src/lib/math.js"],
       }),
-    ).rejects.toThrow(/did not pass the strict checker/);
+    ).rejects.toThrow(/did not pass after 3 round\(s\)[\s\S]*Rolled back: restored 1 original file/);
     expect(fs.existsSync(path.join(repo, ".lithify", "recipe.md"))).toBe(false);
+    expect(fs.existsSync(path.join(repo, "src/lib/math.js"))).toBe(true);
+    expect(fs.existsSync(path.join(repo, "src/lib/math.ts"))).toBe(false);
   });
 
   it("never touches the original fixture", () => {

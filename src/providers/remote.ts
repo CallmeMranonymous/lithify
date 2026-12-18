@@ -1,8 +1,9 @@
 import type { LithifyConfig, ModelPricing } from "../config.ts";
 import { computeCost, fromAnthropicUsage, fromOpenAIUsage } from "./cost.ts";
 import type { AnthropicUsage, OpenAIUsage, TokenUsage } from "./cost.ts";
-import { CreditError, postJson } from "./http.ts";
+import { postJson } from "./http.ts";
 import type { FetchLike, HttpOptions } from "./http.ts";
+import { classifyModel } from "./models.ts";
 import type { Msg } from "./types.ts";
 
 export type CostSource = "api" | "config" | "unpriced";
@@ -13,6 +14,10 @@ export interface RemoteCallResult {
   usage: TokenUsage;
   costUsd: number | null;
   costSource: CostSource;
+  /** True when the model stopped at max_tokens: the text is incomplete. */
+  truncated: boolean;
+  /** The raw finish/stop reason, for messages. */
+  stopReason: string | undefined;
 }
 
 /** Context shared by every remote call in a run. */
@@ -62,19 +67,22 @@ export async function openAiChat(params: {
 
   const json = safeJson(response.text) as {
     model?: string;
-    choices?: Array<{ message?: { content?: unknown } }>;
+    choices?: Array<{ message?: { content?: unknown }; finish_reason?: unknown }>;
     usage?: OpenAIUsage & { cost?: unknown; cost_details?: unknown; reasoning_tokens?: unknown };
   };
-  const content = json.choices?.[0]?.message?.content;
-  const text = typeof content === "string" ? content : contentText(content);
-  if (text === undefined) {
-    throw new Error("Model response had no message content.");
-  }
+  const choice = json.choices?.[0];
+  const stopReason = typeof choice?.finish_reason === "string" ? choice.finish_reason : undefined;
+  const content = choice?.message?.content;
+  const text = (typeof content === "string" ? content : contentText(content)) ?? "";
 
   const usage = fromOpenAIUsage(json.usage ?? { prompt_tokens: 0 });
   const modelUsed = json.model ?? params.model;
-  const cost = resolveCost(json.usage?.cost, usage, params.ctx.pricing[modelUsed]);
-  return { text, modelUsed, usage, ...cost };
+  const cost = resolveCost(json.usage?.cost, usage, params.ctx.pricing[modelUsed], classifyModel(modelUsed));
+  const truncated = stopReason === "length";
+  if (!truncated && text === "") {
+    throw new Error("Model response had no message content.");
+  }
+  return { text, modelUsed, usage, ...cost, truncated, stopReason };
 }
 
 /** Anthropic Messages API call (direct teacher, and the Nexus fallback). */
@@ -106,36 +114,50 @@ export async function anthropicChat(params: {
   const json = safeJson(response.text) as {
     model?: string;
     content?: Array<{ type?: string; text?: unknown }>;
+    stop_reason?: unknown;
     usage?: AnthropicUsage & { cost?: unknown };
   };
+  const stopReason = typeof json.stop_reason === "string" ? json.stop_reason : undefined;
   const text = (json.content ?? [])
     .filter((block) => block.type === "text")
     .map((block) => (typeof block.text === "string" ? block.text : ""))
     .join("\n");
-  if (text === "") {
-    throw new Error("Anthropic response had no text content.");
-  }
 
   const usage = fromAnthropicUsage(json.usage ?? { input_tokens: 0, output_tokens: 0 });
   const modelUsed = json.model ?? params.model;
-  const cost = resolveCost(json.usage?.cost, usage, params.ctx.pricing[modelUsed]);
-  return { text, modelUsed, usage, ...cost };
+  const cost = resolveCost(json.usage?.cost, usage, params.ctx.pricing[modelUsed], classifyModel(modelUsed));
+  const truncated = stopReason === "max_tokens";
+  if (!truncated && text === "") {
+    throw new Error("Anthropic response had no text content.");
+  }
+  return { text, modelUsed, usage, ...cost, truncated, stopReason };
 }
 
 /**
  * Prefer the provider-reported cost (`usage.cost`, USD) when present;
  * otherwise compute from the token counts and config prices; if neither is
  * possible the call is unpriced (null), never $0.
+ *
+ * Closed models (Claude, GPT): if usage.cost is missing, 0, or below the cost
+ * computed from config list prices, the computed cost is recorded — a closed
+ * model is never logged cheaper than its list price.
  */
 export function resolveCost(
   apiCost: unknown,
   usage: TokenUsage,
   pricing: ModelPricing | undefined,
+  modelClass: "open" | "closed" = "open",
 ): { costUsd: number | null; costSource: CostSource } {
-  if (typeof apiCost === "number" && Number.isFinite(apiCost)) {
-    return { costUsd: Math.round(apiCost * 1e8) / 1e8, costSource: "api" };
-  }
   const computed = computeCost(pricing, usage);
+  const hasApiCost = typeof apiCost === "number" && Number.isFinite(apiCost);
+  if (modelClass === "closed" && computed !== null) {
+    if (!hasApiCost || (apiCost as number) <= 0 || (apiCost as number) < computed) {
+      return { costUsd: computed, costSource: "config" };
+    }
+  }
+  if (hasApiCost) {
+    return { costUsd: Math.round((apiCost as number) * 1e8) / 1e8, costSource: "api" };
+  }
   return computed === null
     ? { costUsd: null, costSource: "unpriced" }
     : { costUsd: computed, costSource: "config" };

@@ -1,8 +1,7 @@
 import type { Credentials, LithifyConfig } from "../config.ts";
-import { appendCall } from "./call-log.ts";
+import { runAccountedCall } from "./accounting.ts";
 import type { FetchLike } from "./http.ts";
 import { HttpError, UsageLimitError } from "./http.ts";
-import { classifyModel } from "./models.ts";
 import {
   anthropicChat,
   anthropicCreditMessage,
@@ -33,27 +32,31 @@ export interface NexusProviderOptions {
  *   (`x-anthropic-api-key`); if that fails, directly against the Anthropic
  *   Messages API. Insufficient Anthropic credit is reported clearly and
  *   never retried.
- * - Cost: the response's `usage.cost` when present, otherwise computed from
- *   config prices; the source is logged. maxCostUsd stops a run.
+ * - Cost: reserved before each call and settled after (maxCostUsd holds even
+ *   with parallel calls); usage.cost when present, config prices otherwise,
+ *   with a list-price floor for closed models; the source is logged.
+ * - A reply cut off at max_tokens is never returned.
  */
 export function createNexusProvider(
   config: LithifyConfig,
   credentials: Credentials,
   options: NexusProviderOptions = {},
-): ModelProvider {
+): ModelProvider & { readonly tracker: CostTracker } {
   const tracker = new CostTracker(
     config.maxCostUsd,
     options.onWarn ?? ((message) => console.warn(`[lithify] ${message}`)),
   );
-
-  const remoteContext = (secrets: readonly string[]): RemoteContext => ({
+  const secrets = [credentials.fireworksApiKey, credentials.anthropicApiKey].filter(
+    (s): s is string => s !== undefined,
+  );
+  const ctx: RemoteContext = {
     fetchImpl: options.fetchImpl,
     sleep: options.sleep,
     timeoutMs: config.timeoutMs,
     retry: config.retry,
     secrets,
     pricing: config.pricing,
-  });
+  };
 
   function requireKeys(role: CompleteRequest["role"]): { fireworks: string; anthropic: string | undefined } {
     if (credentials.fireworksApiKey === undefined) {
@@ -64,110 +67,76 @@ export function createNexusProvider(
     if (role === "teacher" && credentials.anthropicApiKey === undefined) {
       throw new Error(
         "Teacher calls need ANTHROPIC_API_KEY (env or .env) for the Fireworks Claude attempt " +
-          "and the direct Anthropic fallback; none is set.",
+          "and the direct Anthropic fallback; none is set. (Or use --teacher handoff.)",
       );
     }
     return { fireworks: credentials.fireworksApiKey, anthropic: credentials.anthropicApiKey };
   }
 
-  return {
-    name: "nexus",
-    async complete(req: CompleteRequest): Promise<CompleteResponse> {
-      tracker.ensureUnderLimit();
-      const keys = requireKeys(req.role);
-      const secrets = [credentials.fireworksApiKey, credentials.anthropicApiKey].filter(
-        (s): s is string => s !== undefined,
-      );
-      const startedAt = Date.now();
+  async function student(req: CompleteRequest, fireworksKey: string): Promise<RemoteCallResult> {
+    // NO Anthropic credential on student calls: Nexus Auto cannot route
+    // them to a closed model.
+    return openAiChat({
+      baseUrl: config.nexusBaseUrl,
+      model: config.models.nexusStudent,
+      apiKey: fireworksKey,
+      system: req.system,
+      messages: req.messages,
+      maxTokens: req.maxTokens,
+      ctx,
+    });
+  }
 
-      let result: RemoteCallResult;
-      if (req.role === "student") {
-        // Student calls go through `auto` with NO Anthropic credential, so
-        // Nexus Auto cannot route them to a closed model.
-        result = await openAiChat({
-          baseUrl: config.nexusBaseUrl,
-          model: config.models.nexusStudent,
-          apiKey: keys.fireworks,
+  async function teacher(req: CompleteRequest, fireworksKey: string, anthropicKey: string): Promise<RemoteCallResult> {
+    try {
+      return await openAiChat({
+        baseUrl: config.nexusBaseUrl,
+        model: config.models.nexusTeacher,
+        apiKey: fireworksKey,
+        system: req.system,
+        messages: req.messages,
+        maxTokens: req.maxTokens,
+        ctx,
+        extraHeaders: { "x-anthropic-api-key": anthropicKey },
+      });
+    } catch (fireworksError) {
+      if (fireworksError instanceof UsageLimitError || !(fireworksError instanceof HttpError)) {
+        throw fireworksError;
+      }
+      // Fireworks rejected the pinned Claude call: fall back to Anthropic directly.
+      try {
+        return await anthropicChat({
+          baseUrl: config.anthropicBaseUrl,
+          model: config.models.directTeacher,
+          apiKey: anthropicKey,
           system: req.system,
           messages: req.messages,
           maxTokens: req.maxTokens,
-          ctx: remoteContext(secrets),
+          ctx,
         });
-      } else {
-        try {
-          result = await openAiChat({
-            baseUrl: config.nexusBaseUrl,
-            model: config.models.nexusTeacher,
-            apiKey: keys.fireworks,
-            system: req.system,
-            messages: req.messages,
-            maxTokens: req.maxTokens,
-            ctx: remoteContext(secrets),
-            extraHeaders: { "x-anthropic-api-key": keys.anthropic! },
-          });
-        } catch (fireworksError) {
-          if (
-            fireworksError instanceof UsageLimitError ||
-            !(fireworksError instanceof HttpError)
-          ) {
-            // Usage limit stops the run; anything that is not an HTTP status
-            // (e.g. the cost limit) is not a routing problem either.
-            throw fireworksError;
-          }
-          // Fireworks rejected the pinned Claude call: fall back to Anthropic directly.
-          try {
-            result = await anthropicChat({
-              baseUrl: config.anthropicBaseUrl,
-              model: config.models.directTeacher,
-              apiKey: keys.anthropic!,
-              system: req.system,
-              messages: req.messages,
-              maxTokens: req.maxTokens,
-              ctx: remoteContext(secrets),
-            });
-          } catch (anthropicError) {
-            if (
-              anthropicError instanceof HttpError &&
-              isAnthropicCreditError(anthropicError.status, anthropicError.body)
-            ) {
-              throw new Error(anthropicCreditMessage());
-            }
-            throw anthropicError;
-          }
+      } catch (anthropicError) {
+        if (anthropicError instanceof HttpError && isAnthropicCreditError(anthropicError.status, anthropicError.body)) {
+          throw new Error(anthropicCreditMessage());
         }
+        throw anthropicError;
       }
+    }
+  }
 
-      tracker.record(result.modelUsed, result.costUsd);
-
-      const response: CompleteResponse = {
-        text: result.text,
-        modelUsed: result.modelUsed,
-        inputTokens: result.usage.inputTokens,
-        outputTokens: result.usage.outputTokens,
-        cacheReadTokens: result.usage.cacheReadTokens,
-        cacheWriteTokens: result.usage.cacheWriteTokens,
-        costUsd: result.costUsd,
-        modelClass: classifyModel(result.modelUsed),
-        costSource: result.costSource,
-      };
-
-      if (options.lithifyDir !== undefined) {
-        appendCall(options.lithifyDir, {
-          timestamp: new Date().toISOString(),
-          role: req.role,
-          model: response.modelUsed,
-          inputTokens: response.inputTokens,
-          outputTokens: response.outputTokens,
-          cacheReadTokens: response.cacheReadTokens,
-          cacheWriteTokens: response.cacheWriteTokens,
-          costUsd: response.costUsd,
-          costSource: result.costSource,
-          modelClass: response.modelClass,
-          latencyMs: Math.max(0, Date.now() - startedAt),
-        });
-      }
-
-      return response;
+  return {
+    name: "nexus",
+    tracker,
+    async complete(req: CompleteRequest): Promise<CompleteResponse> {
+      const keys = requireKeys(req.role);
+      return runAccountedCall({
+        req,
+        config,
+        tracker,
+        requestedModel: req.role === "student" ? config.models.nexusStudent : config.models.nexusTeacher,
+        lithifyDir: options.lithifyDir,
+        call: () =>
+          req.role === "student" ? student(req, keys.fireworks) : teacher(req, keys.fireworks, keys.anthropic!),
+      });
     },
   };
 }

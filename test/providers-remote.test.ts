@@ -7,6 +7,7 @@ import type { LithifyConfig } from "../src/config.ts";
 import { CostLimitError, HttpError, UsageLimitError } from "../src/providers/http.ts";
 import type { FetchLike, HttpResponse } from "../src/providers/http.ts";
 import { classifyModel } from "../src/providers/models.ts";
+import { estimateCallCostUsd } from "../src/providers/tracker.ts";
 import { createDirectProvider } from "../src/providers/direct.ts";
 import { createNexusProvider } from "../src/providers/nexus.ts";
 import { readCalls } from "../src/providers/call-log.ts";
@@ -341,13 +342,19 @@ describe("retry policy", () => {
 });
 
 describe("cost ceiling and secret redaction", () => {
-  it("stops before the next call once maxCostUsd is reached", async () => {
+  it("stops before a call whose reserved estimate would exceed maxCostUsd", async () => {
+    // Price "auto" so the pre-call estimate is known exactly.
+    const config = configWith();
+    config.pricing["auto"] = { inputPerMillion: 1, outputPerMillion: 1 };
+    const estimate = estimateCallCostUsd(config, "auto", studentReq());
+    // Room for exactly two calls' worth of actual cost (each settles at its estimate).
+    config.maxCostUsd = estimate * 2.5;
     const { fetchImpl, requests } = makeFetch(() =>
-      openAiOk("deepseek-v4p1-flash-1214-ultrafast", "ok", { cost: 0.0006 }),
+      openAiOk("deepseek-v4p1-flash-1214-ultrafast", "ok", { cost: estimate }),
     );
-    const provider = createNexusProvider(configWith({ maxCostUsd: 0.001 }), CREDS, { fetchImpl });
-    await provider.complete(studentReq()); // spent 0.0006
-    await provider.complete(studentReq()); // spent 0.0012 >= 0.001
+    const provider = createNexusProvider(config, CREDS, { fetchImpl });
+    await provider.complete(studentReq()); // spent 1x
+    await provider.complete(studentReq()); // spent 2x; 2x + 1x estimate > 2.5x
     await expect(provider.complete(studentReq())).rejects.toBeInstanceOf(CostLimitError);
     expect(requests).toHaveLength(2); // the third call was never sent
   });

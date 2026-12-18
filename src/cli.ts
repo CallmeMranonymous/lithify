@@ -166,17 +166,7 @@ async function runRecipe(repoRoot: string, flags: Map<string, string | boolean>)
   const teacher = teacherChannelFor(repoRoot, config, flags);
   try {
     const result = await runRecipeStep(repoRoot, { teacher, config });
-    process.stdout.write(
-      [
-        `Recipe step complete (${result.coveringSet.length} covering files).`,
-        ...result.files.map(
-          (f) =>
-            `  ${f.from} -> ${f.to}: ${f.passed ? "passed" : "FAILED"} (${f.attempts} round(s))`,
-        ),
-        `Recipe: ${result.recipePath} (v${result.recipeVersion}, ~${result.recipeTokenEstimate} tokens)`,
-        "",
-      ].join("\n"),
-    );
+    process.stdout.write(formatRecipeResult("Recipe step complete", result));
     return 0;
   } catch (err) {
     if (err instanceof TeacherHandoffInterrupt) {
@@ -255,13 +245,7 @@ async function runResume(repoRoot: string): Promise<number> {
     });
     try {
       const result = await runRecipeStep(repoRoot, { teacher, config });
-      process.stdout.write(
-        [
-          "Resumed run complete.",
-          `Recipe: ${result.recipePath} (v${result.recipeVersion})`,
-          "",
-        ].join("\n"),
-      );
+      process.stdout.write(formatRecipeResult("Resumed run complete", result));
       return 0;
     } catch (err) {
       if (err instanceof TeacherHandoffInterrupt) {
@@ -275,6 +259,21 @@ async function runResume(repoRoot: string): Promise<number> {
 
   process.stderr.write(`Cannot resume phase "${state.phase}" yet.\n`);
   return 1;
+}
+
+function formatRecipeResult(title: string, result: Awaited<ReturnType<typeof runRecipeStep>>): string {
+  return [
+    `${title} (${result.coveringSet.length} covering files).`,
+    ...result.files.map((f) => {
+      const runtime = f.runtime !== undefined ? `; ${f.runtime.status}` : "";
+      return `  ${f.from} -> ${f.to}: ${f.passed ? "passed" : "FAILED"} (${f.attempts} round(s)${runtime})`;
+    }),
+    `Recipe: ${result.recipePath} (v${result.recipeVersion}, ~${result.recipeTokenEstimate} tokens)`,
+    ...(result.files.some((f) => f.runtime?.status === "runtime changed")
+      ? ["Behaviour check: see .lithify/runtime-check.json for the per-file diff (reported, not blocking)."]
+      : []),
+    "",
+  ].join("\n");
 }
 
 function printHandoffInstructions(err: TeacherHandoffInterrupt): void {

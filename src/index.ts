@@ -46,8 +46,16 @@ export type {
   OpenAIUsage,
   TokenUsage,
 } from "./providers/index.ts";
+export { checkIntegrity, originalDeclarationText } from "./apply/integrity.ts";
+export type { IntegrityResult } from "./apply/integrity.ts";
+export { applyEdits, EDIT_FORMAT_EXAMPLE, parseEdits } from "./apply/edits.ts";
+export type { ApplyEditsResult, EditError, SearchReplaceEdit } from "./apply/edits.ts";
+export { DriftError, FileGuard, sha256 } from "./apply/guard.ts";
+export type { PlannedWrite, RollbackResult } from "./apply/guard.ts";
+export { compareRuntime, lineDiff, normalize as normalizeRuntime } from "./check/runtimeEquivalence.ts";
+export type { RuntimeCheck, RuntimeStatus } from "./check/runtimeEquivalence.ts";
 export { selectCoveringSet, MAX_COVERING_SET_SIZE } from "./recipe/covering.ts";
-export { runRecipeStep } from "./recipe/recipe.ts";
+export { LITHIFY_DIAG, RecipeStepFailure, runRecipeStep } from "./recipe/recipe.ts";
 export type {
   RecipeFileOutcome,
   RecipeStepOptions,
@@ -157,7 +165,13 @@ export type {
   Msg,
   ProviderOptions,
 } from "./providers/index.ts";
-export { createApiTeacherChannel } from "./providers/teacher.ts";
+export { createApiTeacherChannel, scaledMaxTokens } from "./providers/teacher.ts";
+export { estimateCallCostUsd } from "./providers/tracker.ts";
+export type { Reservation } from "./providers/tracker.ts";
+export { runAccountedCall } from "./providers/accounting.ts";
+export { TruncatedResponseError } from "./providers/http.ts";
+export { clearRunState } from "./providers/handoff.ts";
+export type { FailInfo } from "./providers/handoff.ts";
 export type {
   TeacherChannel,
   TeacherReply,

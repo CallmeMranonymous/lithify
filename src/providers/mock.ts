@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { LithifyConfig } from "../config.ts";
 import { computeCost, estimateTokens } from "./cost.ts";
-import { appendCall } from "./call-log.ts";
+import { appendCall, fileFields } from "./call-log.ts";
 import type { CompleteRequest, CompleteResponse, ModelProvider } from "./types.ts";
 
 export interface MockProviderOptions {
@@ -74,7 +74,9 @@ export function createMockProvider(
           inputTokens: response.inputTokens,
           outputTokens: response.outputTokens,
           costUsd: response.costUsd,
+          mode: "api",
           latencyMs: Math.max(0, Date.now() - startedAt),
+          ...fileFields(req.files),
         });
       }
 
