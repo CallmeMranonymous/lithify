@@ -132,11 +132,9 @@ export function loadNamespace(namespace: string): Record<string, unknown> {
 }
 
 export function hydrate(rawJson: string): void {
-  const parsed = parseConfig(rawJson);
-  if (typeof parsed === "object" && parsed !== null) {
-    for (const [key, value] of Object.entries(parsed)) {
-      store(key, value);
-    }
+  const parsed = parseConfig(rawJson) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(parsed)) {
+    store(key, value);
   }
 }
 `;

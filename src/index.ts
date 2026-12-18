@@ -46,6 +46,26 @@ export type {
   OpenAIUsage,
   TokenUsage,
 } from "./providers/index.ts";
+export {
+  PipelineError,
+  PipelineStopped,
+  STOPPED_EXIT_CODE,
+  runPipeline,
+} from "./pipeline/run.ts";
+export type { PipelineOptions, PipelineResult } from "./pipeline/run.ts";
+export { readAttempts, readPipelineState } from "./pipeline/state.ts";
+export type {
+  AttemptRecord,
+  BatchRecord,
+  FileRecord,
+  FileStatus,
+  PipelineState,
+} from "./pipeline/state.ts";
+export { evaluateMigration, importerBaseline } from "./apply/evaluate.ts";
+export type { EvaluationResult } from "./apply/evaluate.ts";
+export { extractSignatures, importContext } from "./apply/signatures.ts";
+export { studentSystemPrompt, studentUserPrompt } from "./prompts/student.ts";
+export { loadTargetConfig } from "./config.ts";
 export { checkIntegrity, originalDeclarationText } from "./apply/integrity.ts";
 export type { IntegrityResult } from "./apply/integrity.ts";
 export { applyEdits, EDIT_FORMAT_EXAMPLE, parseEdits } from "./apply/edits.ts";

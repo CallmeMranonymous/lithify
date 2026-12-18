@@ -60,6 +60,9 @@ export interface LithifyConfig {
    * tests are the behaviour check. (Deliberate change from BRIEF.md.)
    */
   migrateTests: boolean;
+  /** gitignore-style patterns for files never to migrate (build scripts,
+   *  generated code). They stay in the scan and graph, like tests. */
+  exclude: string[];
   /** Token budget for the recipe. */
   recipeTokenBudget: number;
   /** Number of files sampled for the all-teacher baseline estimate. */
@@ -72,6 +75,18 @@ export interface LithifyConfig {
   maxCostUsd: number;
   /** Port for the local UI (`lithify run --ui`). */
   uiPort: number;
+  /**
+   * The repo's test command for a mix of .js and .ts sources. Used for the
+   * pre-migration baseline AND after each batch, so both are comparable.
+   * null: package.json `scripts.test` (Node commands run with the tsx loader
+   * after migration).
+   */
+  testCommand: string | null;
+  /** Run the test command after every batch (otherwise only at the end). */
+  testEachBatch: boolean;
+  /** Extra dev dependencies to install in the target repo (with
+   *  --ignore-scripts), e.g. a TypeScript preset for the repo's own build. */
+  extraDevDependencies: string[];
   nexusBaseUrl: string;
   fireworksPlatformBaseUrl: string;
   anthropicBaseUrl: string;
@@ -130,10 +145,14 @@ export const DEFAULT_CONFIG: LithifyConfig = {
   retry: { maxRetries: 3, backoffMs: 1_000 },
   maxRepairAttempts: 2,
   migrateTests: false,
+  exclude: [],
   recipeTokenBudget: 3_000,
   baselineSampleSize: 10,
   maxCostUsd: 2,
   uiPort: 4319,
+  testCommand: null,
+  testEachBatch: true,
+  extraDevDependencies: [],
   nexusBaseUrl: "https://api.fireworks.ai/inference/v1",
   fireworksPlatformBaseUrl: "https://api.fireworks.ai/inference/v1",
   anthropicBaseUrl: "https://api.anthropic.com",
@@ -167,6 +186,30 @@ export function loadConfig(options: LoadConfigOptions = {}): LithifyConfig {
   }
 
   return mergeConfig(DEFAULT_CONFIG, fileConfig, options.overrides);
+}
+
+/** Where a target repo's Lithify config may live, in priority order. The
+ *  `.lithify/` location is ignored by git, so it never dirties the repo. */
+export function targetConfigCandidates(repoRoot: string): string[] {
+  return [
+    path.join(repoRoot, CONFIG_FILE_NAME),
+    path.join(repoRoot, ".lithify", CONFIG_FILE_NAME),
+  ];
+}
+
+/**
+ * Config for a target repo: `<repo>/lithify.config.json`, else
+ * `<repo>/.lithify/lithify.config.json`, else the current directory's.
+ */
+export function loadTargetConfig(
+  repoRoot: string,
+  overrides?: Partial<LithifyConfig>,
+): LithifyConfig {
+  const found = targetConfigCandidates(path.resolve(repoRoot)).find((p) => fs.existsSync(p));
+  return loadConfig({
+    ...(found !== undefined ? { configPath: found } : { dir: process.cwd() }),
+    ...(overrides !== undefined ? { overrides } : {}),
+  });
 }
 
 function readConfigFile(configPath: string): Record<string, unknown> {
@@ -259,6 +302,21 @@ function validateConfig(value: unknown): asserts value is LithifyConfig {
   }
   if (typeof value["maxCostUsd"] !== "number" || !Number.isFinite(value["maxCostUsd"]) || value["maxCostUsd"] <= 0) {
     throw new ConfigError("config.maxCostUsd must be a positive number.");
+  }
+  if (value["testCommand"] !== null && typeof value["testCommand"] !== "string") {
+    throw new ConfigError("config.testCommand must be a string or null.");
+  }
+  if (!Array.isArray(value["exclude"]) || !(value["exclude"] as unknown[]).every((p) => typeof p === "string")) {
+    throw new ConfigError("config.exclude must be an array of gitignore-style patterns.");
+  }
+  if (typeof value["testEachBatch"] !== "boolean") {
+    throw new ConfigError("config.testEachBatch must be true or false.");
+  }
+  if (
+    !Array.isArray(value["extraDevDependencies"]) ||
+    !(value["extraDevDependencies"] as unknown[]).every((d) => typeof d === "string")
+  ) {
+    throw new ConfigError("config.extraDevDependencies must be an array of package specs.");
   }
   if (!isPlainObject(value["models"])) {
     throw new ConfigError("config.models must be an object.");

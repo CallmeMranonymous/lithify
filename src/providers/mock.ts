@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { LithifyConfig } from "../config.ts";
 import { computeCost, estimateTokens } from "./cost.ts";
 import { appendCall, fileFields } from "./call-log.ts";
+import { classifyModel } from "./models.ts";
 import type { CompleteRequest, CompleteResponse, ModelProvider } from "./types.ts";
 
 export interface MockProviderOptions {
@@ -64,7 +65,9 @@ export function createMockProvider(
           cacheWriteTokens: 0,
           outputTokens,
         }),
+        modelClass: classifyModel(modelUsed),
       };
+      response.costSource = response.costUsd === null ? "unpriced" : "config";
 
       if (options.lithifyDir !== undefined) {
         appendCall(options.lithifyDir, {

@@ -128,7 +128,13 @@ export function setupTsconfig(repoRoot: string, options: TsconfigSetupOptions = 
     noEmit: true,
     skipLibCheck: true,
   };
-  if (existingOptions["module"] === undefined && existingOptions["moduleResolution"] === undefined) {
+  // Keep the repo's module settings only when they pin a modern resolution.
+  // `module` alone (e.g. jsconfig's "system", "es6", "esnext") implies the
+  // legacy Classic resolution, which cannot resolve the repo's imports the
+  // way its bundler or Node does — so Lithify chooses per repo kind.
+  const existingModule = String(existingOptions["module"] ?? "").toLowerCase();
+  const modernModule = ["node16", "node18", "nodenext", "preserve"].includes(existingModule);
+  if (existingOptions["moduleResolution"] === undefined && !modernModule) {
     overrideOptions["module"] = moduleSetting === "Bundler" ? "ESNext" : "NodeNext";
     overrideOptions["moduleResolution"] = moduleSetting;
   }

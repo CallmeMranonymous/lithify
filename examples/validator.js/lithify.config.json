@@ -1,0 +1,6 @@
+{
+  "testCommand": "npx rimraf index.js lib validator.js validator.min.js && npx babel src -d . --extensions .js,.ts --presets @babel/preset-typescript && node .lithify/harness/build-browser-ts.mjs && npx uglifyjs validator.js -o validator.min.js --compress --mangle --comments /Copyright/ && npx mocha --require ./.lithify/harness/register-ts.cjs --reporter dot --recursive",
+  "extraDevDependencies": ["@babel/preset-typescript@7"],
+  "exclude": ["build-browser.mjs"],
+  "concurrency": 4
+}

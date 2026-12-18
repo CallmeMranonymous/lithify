@@ -4,13 +4,21 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderName, TeacherMode } from "./config.ts";
-import { CONFIG_FILE_NAME, loadConfig } from "./config.ts";
+import { loadTargetConfig } from "./config.ts";
+import type { LithifyConfig } from "./config.ts";
+import {
+  PipelineStopped,
+  STOPPED_EXIT_CODE,
+  runPipeline,
+} from "./pipeline/run.ts";
+import type { PipelineResult } from "./pipeline/run.ts";
+import { readPipelineState } from "./pipeline/state.ts";
 import {
   HANDOFF_EXIT_CODE,
   TeacherHandoffInterrupt,
   createHandoffTeacherChannel,
 } from "./providers/handoff.ts";
-import type { RunState } from "./providers/handoff.ts";
+import type { PendingRequest, RunState } from "./providers/handoff.ts";
 import { parseTeacherResponse } from "./providers/teacherResponse.ts";
 import { createApiTeacherChannel } from "./providers/teacher.ts";
 import type { TeacherChannel } from "./providers/teacher.ts";
@@ -128,7 +136,7 @@ export async function main(argv: readonly string[]): Promise<number> {
         process.stderr.write(USAGE);
         return 1;
       }
-      if (command === "run" || command === "replay" || command === "report") {
+      if (command === "replay" || command === "report") {
         return notImplemented(command, target, parsed.flags);
       }
       const repoRoot = path.resolve(target);
@@ -138,6 +146,7 @@ export async function main(argv: readonly string[]): Promise<number> {
       }
       if (command === "scan") return runScan(repoRoot);
       if (command === "recipe") return runRecipe(repoRoot, parsed.flags);
+      if (command === "run") return runRun(repoRoot, parsed.flags);
       return runResume(repoRoot);
     }
     default:
@@ -150,7 +159,7 @@ export async function main(argv: readonly string[]): Promise<number> {
 function runScan(repoRoot: string): number {
   try {
     const config = configFor(repoRoot);
-    const result = scanRepo(repoRoot, { migrateTests: config.migrateTests });
+    const result = scanRepo(repoRoot, { migrateTests: config.migrateTests, exclude: config.exclude });
     const scanFile = persistScan(result);
     process.stdout.write(formatScanSummary(result));
     process.stdout.write(`\nWrote ${scanFile}\n`);
@@ -163,7 +172,7 @@ function runScan(repoRoot: string): number {
 
 async function runRecipe(repoRoot: string, flags: Map<string, string | boolean>): Promise<number> {
   const config = configFor(repoRoot, flags);
-  const teacher = teacherChannelFor(repoRoot, config, flags);
+  const teacher = teacherChannelFor(repoRoot, config);
   try {
     const result = await runRecipeStep(repoRoot, { teacher, config });
     process.stdout.write(formatRecipeResult("Recipe step complete", result));
@@ -178,12 +187,105 @@ async function runRecipe(repoRoot: string, flags: Map<string, string | boolean>)
   }
 }
 
+async function runRun(repoRoot: string, flags: Map<string, string | boolean>): Promise<number> {
+  const existing = readPipelineState(repoRoot);
+  if (existing !== undefined && !existing.done) {
+    process.stderr.write(
+      `A Lithify run is already in progress on branch ${existing.branch}. Continue it with:\n  lithify resume <repo>\n`,
+    );
+    return 1;
+  }
+  const limitFlag = flags.get("limit");
+  const limit = typeof limitFlag === "string" ? Number(limitFlag) : undefined;
+  return runPipelineCli(repoRoot, configFor(repoRoot, flags), limit);
+}
+
+async function runPipelineCli(
+  repoRoot: string,
+  config: ReturnType<typeof configFor>,
+  limit: number | undefined,
+): Promise<number> {
+  const teacher = teacherChannelFor(repoRoot, config);
+  const student = getProvider(config, { lithifyDir: path.join(repoRoot, ".lithify") });
+  try {
+    const result = await runPipeline(repoRoot, {
+      config,
+      teacher,
+      student,
+      limit,
+      onProgress: (message) => process.stdout.write(`${message}\n`),
+    });
+    process.stdout.write(formatPipelineResult(result));
+    return 0;
+  } catch (err) {
+    if (err instanceof TeacherHandoffInterrupt) {
+      printHandoffInstructions(err);
+      return HANDOFF_EXIT_CODE;
+    }
+    if (err instanceof PipelineStopped) {
+      process.stdout.write(
+        `Stopped cleanly (${err.reason}): ${err.message}\n` +
+          "Progress is saved; finished files will not be repeated. Continue with:\n  lithify resume <repo>\n",
+      );
+      return STOPPED_EXIT_CODE;
+    }
+    process.stderr.write(`Run failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+function formatPipelineResult(result: PipelineResult): string {
+  const { state } = result;
+  const lines = [
+    "",
+    `Run complete on branch ${state.branch} (base ${state.baseBranch} @ ${state.baseCommit.slice(0, 8)}).`,
+    `  teacher (covering set): ${Object.keys(state.coveringTargets).length} migrated` +
+      (Object.keys(state.coveringNeedsHuman).length > 0 ? `, ${Object.keys(state.coveringNeedsHuman).length} needs-human` : ""),
+    `  student: ${result.passed.length} migrated, ${result.failed.length} left as JS` +
+      ((state.plan?.excludedByLimit ?? 0) > 0 ? `; ${state.plan!.excludedByLimit} not attempted (--limit)` : ""),
+  ];
+  if (state.testBaseline !== undefined && state.testBaseline !== null) {
+    lines.push(`  tests before migration: exit ${state.testBaseline.exitCode}, ${state.testBaseline.passed ?? "?"} passing, ${state.testBaseline.failed ?? "?"} failing`);
+  }
+  const lastTest = [...(state.plan?.batches ?? [])].reverse().find((b) => b.test !== undefined)?.test ?? state.finalTest;
+  if (lastTest !== undefined) {
+    lines.push(`  tests after last batch: ${lastTest.verdict} — exit ${lastTest.exitCode}, ${lastTest.passed ?? "?"} passing, ${lastTest.failed ?? "?"} failing`);
+  }
+  if (state.finalProjectCheck !== undefined) {
+    lines.push(
+      `  whole-project check: ${state.finalProjectCheck.ok ? "every migrated file passes" : `${state.finalProjectCheck.errorCount} problem(s) in ${state.finalProjectCheck.filesWithErrors.join(", ")}`}`,
+    );
+  }
+  if (result.failed.length > 0) {
+    lines.push("", "Left as JS for repair (milestone 6):");
+    for (const rec of result.failed) lines.push(`  ${rec.from} [${rec.status}]: ${rec.reasons[0] ?? "failed"}`);
+  }
+  lines.push("", "Per-attempt log: .lithify/attempts.jsonl; calls: .lithify/calls.jsonl", "");
+  return lines.join("\n");
+}
+
 async function runResume(repoRoot: string): Promise<number> {
+  const pipeline = readPipelineState(repoRoot);
   const state = readRunState(repoRoot);
+
+  // A pipeline run (`lithify run`) in progress: validate any pending teacher
+  // response, then continue the pipeline with its saved options.
+  if (pipeline !== undefined && !pipeline.done) {
+    if (state !== undefined && state.stepPosition !== "done" && state.pending !== undefined) {
+      const invalid = validatePendingResponse(repoRoot, state.pending);
+      if (invalid !== undefined) return invalid;
+    }
+    const config = configFor(repoRoot, undefined, {
+      provider: pipeline.options.provider as ProviderName,
+      teacherMode: pipeline.options.teacherMode as TeacherMode,
+    });
+    return runPipelineCli(repoRoot, config, pipeline.options.limit ?? undefined);
+  }
+
   if (state === undefined) {
     process.stderr.write(
-      `Nothing to resume: no .lithify/run-state.json in ${repoRoot}. Start the step first, e.g.\n` +
-        `  lithify recipe <repo> --teacher handoff\n`,
+      `Nothing to resume: no .lithify/run-state.json or pipeline in ${repoRoot}. Start first, e.g.\n` +
+        `  lithify run <repo> --teacher handoff\n`,
     );
     return 1;
   }
@@ -199,10 +301,37 @@ async function runResume(repoRoot: string): Promise<number> {
     );
     return 1;
   }
+  const invalid = validatePendingResponse(repoRoot, pending);
+  if (invalid !== undefined) return invalid;
 
-  // Validate the response file BEFORE re-entering the pipeline.
+  if (state.phase === "recipe") {
+    const config = configFor(repoRoot);
+    const teacher = createHandoffTeacherChannel(repoRoot, {
+      config,
+      lithifyDir: path.join(repoRoot, ".lithify"),
+    });
+    try {
+      const result = await runRecipeStep(repoRoot, { teacher, config });
+      process.stdout.write(formatRecipeResult("Resumed run complete", result));
+      return 0;
+    } catch (err) {
+      if (err instanceof TeacherHandoffInterrupt) {
+        printHandoffInstructions(err);
+        return HANDOFF_EXIT_CODE;
+      }
+      process.stderr.write(`Resume failed: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+  }
+
+  process.stderr.write(`Cannot resume phase "${state.phase}" yet.\n`);
+  return 1;
+}
+
+/** Check the pending handoff response before re-entering any step.
+ *  Returns an exit code when it is missing/malformed/stale. */
+function validatePendingResponse(repoRoot: string, pending: PendingRequest): number | undefined {
   const responseAbs = path.join(repoRoot, ...pending.responseFile.split("/"));
-  const requestAbs = path.join(repoRoot, ...pending.requestFile.split("/"));
   if (!fs.existsSync(responseAbs)) {
     process.stderr.write(
       [
@@ -236,29 +365,7 @@ async function runResume(repoRoot: string): Promise<number> {
     );
     return 1;
   }
-
-  if (state.phase === "recipe") {
-    const config = configFor(repoRoot);
-    const teacher = createHandoffTeacherChannel(repoRoot, {
-      config,
-      lithifyDir: path.join(repoRoot, ".lithify"),
-    });
-    try {
-      const result = await runRecipeStep(repoRoot, { teacher, config });
-      process.stdout.write(formatRecipeResult("Resumed run complete", result));
-      return 0;
-    } catch (err) {
-      if (err instanceof TeacherHandoffInterrupt) {
-        printHandoffInstructions(err);
-        return HANDOFF_EXIT_CODE;
-      }
-      process.stderr.write(`Resume failed: ${err instanceof Error ? err.message : String(err)}\n`);
-      return 1;
-    }
-  }
-
-  process.stderr.write(`Cannot resume phase "${state.phase}" yet.\n`);
-  return 1;
+  return undefined;
 }
 
 function formatRecipeResult(title: string, result: Awaited<ReturnType<typeof runRecipeStep>>): string {
@@ -296,27 +403,25 @@ function printHandoffInstructions(err: TeacherHandoffInterrupt): void {
   );
 }
 
-/** Config for a target repo: the repo's lithify.config.json if present, else
- *  cwd's, with --provider/--teacher flags applied last. */
-function configFor(repoRoot: string, flags?: Map<string, string | boolean>) {
-  const repoConfig = path.join(repoRoot, CONFIG_FILE_NAME);
-  const config = loadConfig({
-    dir: fs.existsSync(repoConfig) ? repoRoot : process.cwd(),
-  });
+/** Config for a target repo (`<repo>/lithify.config.json`, else
+ *  `<repo>/.lithify/lithify.config.json`, else cwd's), with saved options and
+ *  then --provider/--teacher flags applied last. */
+function configFor(
+  repoRoot: string,
+  flags?: Map<string, string | boolean>,
+  saved?: { provider: ProviderName; teacherMode: TeacherMode },
+): LithifyConfig {
+  const config = loadTargetConfig(repoRoot);
   const provider = flags?.get("provider");
   const teacher = flags?.get("teacher");
   return {
     ...config,
-    provider: typeof provider === "string" ? (provider as ProviderName) : config.provider,
-    teacherMode: typeof teacher === "string" ? (teacher as TeacherMode) : config.teacherMode,
+    provider: typeof provider === "string" ? (provider as ProviderName) : saved?.provider ?? config.provider,
+    teacherMode: typeof teacher === "string" ? (teacher as TeacherMode) : saved?.teacherMode ?? config.teacherMode,
   };
 }
 
-function teacherChannelFor(
-  repoRoot: string,
-  config: ReturnType<typeof configFor>,
-  _flags: Map<string, string | boolean>,
-): TeacherChannel {
+function teacherChannelFor(repoRoot: string, config: LithifyConfig): TeacherChannel {
   if (config.teacherMode === "handoff") {
     return createHandoffTeacherChannel(repoRoot, {
       config,
@@ -342,7 +447,6 @@ function notImplemented(
   flags: Map<string, string | boolean>,
 ): number {
   const milestone: Record<string, string> = {
-    run: "milestone 5",
     replay: "milestone 8",
     report: "milestone 7",
   };

@@ -28,7 +28,7 @@ export function selectCoveringSet(
   maxSize: number = MAX_COVERING_SET_SIZE,
 ): string[] {
   const candidates = files.filter(
-    (f) => !f.isTest && f.syntaxErrors.length === 0 && f.patterns.length > 0,
+    (f) => !f.isTest && !f.excluded && f.syntaxErrors.length === 0 && f.patterns.length > 0,
   );
   if (candidates.length === 0) {
     // A repo with no detectable patterns: any leaf-ish file works.
@@ -164,7 +164,7 @@ function* combinations(items: readonly string[], size: number): Generator<string
 }
 
 function fallbackLeaf(files: readonly ScanFile[]): ScanFile[] {
-  const eligible = files.filter((f) => !f.isTest && f.syntaxErrors.length === 0);
+  const eligible = files.filter((f) => !f.isTest && !f.excluded && f.syntaxErrors.length === 0);
   if (eligible.length === 0) return [];
   const sorted = [...eligible].sort((a, b) => a.imports.length - b.imports.length || a.lines - b.lines);
   return sorted.slice(0, 1);

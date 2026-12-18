@@ -34,6 +34,8 @@ export interface ScanFile {
   cluster: string;
   /** Test file (*.test.*, *.spec.*, __tests__/, test/, tests/). */
   isTest: boolean;
+  /** Matched config.exclude: never migrated, never in the covering set. */
+  excluded: boolean;
   /** Detected patterns, in PATTERN_KEYS order. */
   patterns: PatternKey[];
   /** Resolved local files this file imports. */

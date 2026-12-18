@@ -158,11 +158,9 @@ export function loadNamespace(namespace: string): Record<string, unknown> {
 }
 
 export function hydrate(rawJson: string): void {
-  const parsed = parseConfig(rawJson);
-  if (typeof parsed === "object" && parsed !== null) {
-    for (const [key, value] of Object.entries(parsed)) {
-      store(key, value);
-    }
+  const parsed = parseConfig(rawJson) as Record<string, unknown>;
+  for (const [key, value] of Object.entries(parsed)) {
+    store(key, value);
   }
 }
 `;
@@ -474,12 +472,13 @@ describe("3. drift: a source changed after the request was written is never over
 
 // ==== 4. Behaviour check =====================================================
 
-describe("4. behaviour check: types stripped and compared with the original (report only)", () => {
+describe("4. behaviour check: types stripped and compared with the original", () => {
   it("records 'runtime identical' when only types were added", () => {
     expect(compareRuntime("format.js", read(FIXTURE, "src/lib/format.js"), "format.ts", FORMAT_TS)).toEqual({
       from: "format.js",
       to: "format.ts",
       status: "runtime identical",
+      allowedChanges: [],
       diff: [],
     });
     // Parentheses left behind by a removed `as` do not count as a change.
@@ -494,7 +493,7 @@ describe("4. behaviour check: types stripped and compared with the original (rep
     expect(check.diff).toEqual(["- return value;", "+ return value + 1;"].map((l) => l.replace("- ", "-     ").replace("+ ", "+     ")));
   });
 
-  it("recipe step reports it per file in the result and .lithify/runtime-check.json, without blocking", async () => {
+  it("recipe step records it per file in the result and .lithify/runtime-check.json", async () => {
     const repo = copyFixture();
     const teacher = scriptedTeacher((req) => {
       if (isCovering(req)) {
@@ -506,13 +505,12 @@ describe("4. behaviour check: types stripped and compared with the original (rep
     const byFile = Object.fromEntries(result.files.map((f) => [f.from, f.runtime?.status]));
     expect(byFile).toEqual({
       "src/lib/format.js": "runtime identical",
-      // STORAGE_TS added a typeof guard: a real behaviour change, reported.
-      "src/lib/storage.js": "runtime changed",
+      "src/lib/storage.js": "runtime identical",
     });
     const recorded = JSON.parse(read(repo, ".lithify/runtime-check.json")) as Record<string, { status: string; diff: string[] }>;
-    expect(recorded["src/lib/storage.js"]!.status).toBe("runtime changed");
-    expect(recorded["src/lib/storage.js"]!.diff.some((l) => l.includes('typeof parsed === "object"'))).toBe(true);
-    expect(result.files.every((f) => f.passed)).toBe(true); // not blocked
+    expect(recorded["src/lib/storage.js"]!.status).toBe("runtime identical");
+    expect(result.files.every((f) => f.passed)).toBe(true);
+    // "runtime changed" no longer passes — see test/milestone5.test.ts (A).
   });
 });
 
@@ -565,8 +563,11 @@ describe("6. failures restore originals, remove generated files, and allow a cle
     // Waiting: nothing restored or removed while the request is out.
     expect(exists(repo, "src/lib/format.js")).toBe(true);
 
+    // Both covering files broken: once repairs run out none passed, so the
+    // whole step fails and rolls back.
     const broken = STORAGE_TS.replace("export function store(key: string, value: unknown): void {", "export function store(key, value) {");
-    writeHandoffResponse(repo, [fileBlock("src/lib/format.ts", FORMAT_TS), fileBlock("src/lib/storage.ts", broken)].join("\n"));
+    const brokenFormat = FORMAT_TS.replace("export function parseConfig(raw: string): unknown {", "export function parseConfig(raw) {");
+    writeHandoffResponse(repo, [fileBlock("src/lib/format.ts", brokenFormat), fileBlock("src/lib/storage.ts", broken)].join("\n"));
     expect(await main(["resume", repo])).toBe(1);
     expect(stderr).toContain("Rolled back: restored 2 original file(s), removed 2 generated file(s)");
     expect(stderr).toContain("You can rerun the step from a clean state");

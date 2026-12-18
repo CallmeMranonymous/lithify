@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import ignore from "ignore";
 import ts from "typescript";
 import { orderBatches } from "../graph/order.ts";
 import { discoverSourceFiles } from "./discover.ts";
@@ -13,6 +14,10 @@ export interface ScanOptions {
   /** Include test files in migration batches (config.migrateTests).
    *  Default false: tests stay in the scan and graph as the behaviour check. */
   migrateTests?: boolean;
+  /** gitignore-style patterns for files that must never be migrated (build
+   *  scripts, generated code). They stay in the scan and graph, like tests,
+   *  but never enter a migration batch or the covering set. */
+  exclude?: readonly string[];
 }
 
 /**
@@ -45,7 +50,11 @@ export function scanRepo(repoRoot: string, options: ScanOptions = {}): ScanResul
   );
 
   const isTest = new Map(paths.map((p) => [p, isTestFile(p)]));
-  const migratable = new Set(paths.filter((p) => migrateTests || !isTest.get(p)));
+  const excludeMatcher = ignore().add([...(options.exclude ?? [])]);
+  const isExcluded = new Map(paths.map((p) => [p, excludeMatcher.ignores(p)]));
+  const migratable = new Set(
+    paths.filter((p) => (migrateTests || !isTest.get(p)) && !isExcluded.get(p)),
+  );
 
   // Batches and cycles are computed over migratable files only. Test files
   // remain in the graph (imports / importedBy) but never enter a batch unless
@@ -69,6 +78,7 @@ export function scanRepo(repoRoot: string, options: ScanOptions = {}): ScanResul
     lines: a.lines,
     cluster: clusterOf(a.path, dominantRoot),
     isTest: isTest.get(a.path) ?? false,
+    excluded: isExcluded.get(a.path) ?? false,
     patterns: a.patterns,
     imports: [...(graph.edges.get(a.path) ?? [])].sort(),
     importedBy: [...(importedBy.get(a.path) ?? [])].sort(),

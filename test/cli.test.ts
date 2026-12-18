@@ -72,7 +72,7 @@ describe("main: flag validation", () => {
   });
 
   it("accepts --provider=mock in the inline form", async () => {
-    expect(await main(["run", "repo", "--provider=mock"])).toBe(0);
+    expect(await main(["replay", "repo", "--provider=mock"])).toBe(0);
     expect(stdout).toContain("provider=mock");
   });
 
@@ -82,7 +82,7 @@ describe("main: flag validation", () => {
   });
 
   it("accepts --teacher handoff", async () => {
-    expect(await main(["run", "repo", "--teacher", "handoff"])).toBe(0);
+    expect(await main(["replay", "repo", "--teacher", "handoff"])).toBe(0);
     expect(stdout).toContain("teacher=handoff");
   });
 
@@ -109,14 +109,14 @@ describe("main: --measure-baseline is a plain flag", () => {
     expect(parsed.positional).toEqual(["fixtures/demo-js"]);
     expect(parsed.flags.get("measure-baseline")).toBe(true);
     // And end-to-end through main: the repo path is still the target.
-    expect(await main(["run", "fixtures/demo-js", "--measure-baseline"])).toBe(0);
-    expect(stdout).toContain('"run fixtures/demo-js"');
+    expect(await main(["replay", "fixtures/demo-js", "--measure-baseline"])).toBe(0);
+    expect(stdout).toContain('"replay fixtures/demo-js"');
   });
 
   it("sample size comes from config, not from a flag value", async () => {
     // If a value follows, it must NOT be consumed by the flag — it becomes a
     // stray positional, which is a loud error rather than a silent swallow.
-    expect(await main(["run", "repo", "--measure-baseline", "10"])).toBe(1);
+    expect(await main(["replay", "repo", "--measure-baseline", "10"])).toBe(1);
     expect(stderr).toContain("takes exactly one path argument");
   });
 });
@@ -163,9 +163,9 @@ describe("main: commands", () => {
     }
   });
 
-  it("run prints a not-yet-implemented notice for its milestone", async () => {
-    expect(await main(["run", "some/repo", "--provider", "mock"])).toBe(0);
-    expect(stdout).toContain("milestone 5");
+  it("replay prints a not-yet-implemented notice for its milestone", async () => {
+    expect(await main(["replay", "some/repo", "--provider", "mock"])).toBe(0);
+    expect(stdout).toContain("milestone 8");
   });
 });
 

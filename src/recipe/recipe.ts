@@ -1,16 +1,16 @@
 import fs from "node:fs";
 import path from "node:path";
 import { applyEdits } from "../apply/edits.ts";
-import { DriftError, FileGuard } from "../apply/guard.ts";
+import { LITHIFY_DIAG, diag, evaluateMigration, importerBaseline } from "../apply/evaluate.ts";
+import { DriftError, FileGuard, readBytesB64 } from "../apply/guard.ts";
 import type { PlannedWrite, RollbackResult } from "../apply/guard.ts";
-import { checkIntegrity, originalDeclarationText } from "../apply/integrity.ts";
+import { originalDeclarationText } from "../apply/integrity.ts";
 import { CheckService } from "../check/checker.ts";
 import type { DiagnosticInfo } from "../check/checker.ts";
 import { ensureGitExclude } from "../check/gitExclude.ts";
 import { planRename } from "../check/renames.ts";
-import { compareRuntime } from "../check/runtimeEquivalence.ts";
 import type { RuntimeCheck } from "../check/runtimeEquivalence.ts";
-import { CONFIG_FILE_NAME, loadConfig } from "../config.ts";
+import { loadTargetConfig } from "../config.ts";
 import type { LithifyConfig } from "../config.ts";
 import { estimateTokens } from "../providers/cost.ts";
 import { TeacherHandoffInterrupt, clearRunState } from "../providers/handoff.ts";
@@ -27,12 +27,7 @@ import type { MigrationPair } from "../prompts/recipe.ts";
 import { scanRepo } from "../scan/scan.ts";
 import { selectCoveringSet } from "./covering.ts";
 
-/** Lithify's own diagnostic codes for non-compiler failures. */
-export const LITHIFY_DIAG = {
-  missingDeclarations: 9002,
-  editFailed: 9003,
-  noFileBlock: 9004,
-} as const;
+export { LITHIFY_DIAG };
 
 export interface RecipeFileOutcome {
   from: string;
@@ -42,8 +37,10 @@ export interface RecipeFileOutcome {
   passed: boolean;
   diagnostics: DiagnosticInfo[];
   escapeHatches: FailInfo["escapeHatches"];
-  /** Behaviour check (report only): types stripped vs the original. */
+  /** Behaviour check: types stripped vs the original. */
   runtime?: RuntimeCheck;
+  /** Set when repairs ran out: the original was restored. */
+  needsHuman?: string;
 }
 
 export interface RecipeStepResult {
@@ -85,24 +82,23 @@ const RUNTIME_CHECK_FILE = "runtime-check.json";
  *
  * 1. Scan, then pick the covering set (2–3 files, never tests).
  * 2. ONE teacher request migrates all covering files (full files). Every
- *    model-written file must keep all exports and top-level declarations of
- *    the original (PropTypes code excepted) and pass the strict checker.
+ *    model-written file goes through the shared evaluator (integrity,
+ *    compiler with per-file blame, escape hatches, runtime equivalence).
  *    Failures go to grouped repair rounds (all failing files in one request,
- *    search/replace edits only), up to `maxRepairAttempts`.
+ *    search/replace edits only), up to `maxRepairAttempts`. A file that
+ *    still fails is marked needs-human and its original restored; the step
+ *    continues with the files that passed (and fails only if none did).
  * 3. ONE teacher request writes recipe.md from the actual migrations.
- * 4. Behaviour check (report only): stripped types vs original, per file.
  *
  * Safety: every write/delete is guarded against outside changes (DriftError:
- * nothing changed); on failure the originals are restored, generated files
- * removed and the run state cleared for a clean restart. Waiting for a
- * handoff is not a failure. `.lithify/` is kept out of git via
+ * nothing changed); on failure the originals are restored byte for byte,
+ * generated files removed and the run state cleared for a clean restart.
+ * Waiting for a handoff is not a failure. `.lithify/` is kept out of git via
  * .git/info/exclude.
  */
 export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions = {}): Promise<RecipeStepResult> {
   const absRoot = path.resolve(repoRoot);
-  const config =
-    options.config ??
-    loadConfig({ dir: fs.existsSync(path.join(absRoot, CONFIG_FILE_NAME)) ? absRoot : process.cwd() });
+  const config = options.config ?? loadTargetConfig(absRoot);
   const teacher = options.teacher ?? createApiTeacherChannel(createMockProvider(config));
   const handoff = teacher.mode === "handoff" ? (teacher as HandoffChannel) : undefined;
 
@@ -114,32 +110,54 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
   }
   if (state?.stepPosition === "done") return resultFromDoneState(absRoot, state);
 
+  const checker = new CheckService(absRoot);
+
   // ---- Initialise (fresh) or restore (resume) ----
   let coveringSet: string[];
   let targets: Record<string, string>;
   let originals: Record<string, string>;
+  let originalBytes: Record<string, string>;
+  let baselines: Record<string, string[]>;
   let attempts: Record<string, number>;
+  const needsHuman: Record<string, string> = { ...(state?.needsHuman ?? {}) };
   if (state !== undefined) {
     ({ coveringSet, targets, originals, attempts } = state);
+    originalBytes = state.originalBytes ?? {};
+    baselines = state.importerBaseline ?? {};
   } else {
-    const scan = scanRepo(absRoot, { migrateTests: config.migrateTests });
+    const scan = scanRepo(absRoot, { migrateTests: config.migrateTests, exclude: config.exclude });
     coveringSet = [...(options.coveringSet ?? selectCoveringSet(scan.files))].sort();
-    if (coveringSet.length === 0) throw new Error("No files to build a covering set from: nothing to migrate.");
+    if (coveringSet.length === 0) {
+      checker.dispose();
+      throw new Error("No files to build a covering set from: nothing to migrate.");
+    }
     targets = {};
     originals = {};
+    originalBytes = {};
+    baselines = {};
     attempts = {};
     for (const from of coveringSet) {
       const abs = path.join(absRoot, ...from.split("/"));
-      if (!fs.existsSync(abs)) throw new Error(`Covering-set file ${from} does not exist.`);
+      if (!fs.existsSync(abs)) {
+        checker.dispose();
+        throw new Error(`Covering-set file ${from} does not exist.`);
+      }
       const source = fs.readFileSync(abs, "utf8");
       const rename = planRename(from, source);
-      if (!rename.ok) throw new Error(`Covering-set file cannot be migrated: ${rename.message}`);
+      if (!rename.ok) {
+        checker.dispose();
+        throw new Error(`Covering-set file cannot be migrated: ${rename.message}`);
+      }
       originals[from] = source;
+      originalBytes[from] = readBytesB64(abs);
       targets[from] = rename.to;
     }
+    // Importer diagnostics BEFORE any covering file changes: later, only new
+    // importer errors are blamed on a covering file.
+    for (const from of coveringSet) baselines[from] = importerBaseline(checker, from);
   }
 
-  const guard = new FileGuard(absRoot, originals, state?.written ?? {});
+  const guard = new FileGuard(absRoot, originals, state?.written ?? {}, originalBytes);
   if (handoff !== undefined && state === undefined) {
     state = {
       phase: "recipe",
@@ -149,6 +167,8 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
       coveringSet,
       targets,
       originals,
+      originalBytes,
+      importerBaseline: baselines,
       written: {},
       attempts,
     };
@@ -158,53 +178,29 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
     if (handoff === undefined || state === undefined) return;
     state.attempts = attempts;
     state.written = guard.writtenHashes();
+    state.needsHuman = needsHuman;
     handoff.writeState(state);
   };
 
-  const checker = new CheckService(absRoot);
+  // Files already given up (needs-human) during this step, for the final report.
+  const restoredSoFar: RollbackResult = { restored: [], removed: [], skipped: [] };
   try {
     const failing = new Map<string, FailInfo>();
-
-    /** Integrity vs the original, then the strict check. */
-    const evaluate = (from: string): FailInfo | undefined => {
-      const target = targets[from]!;
-      const targetAbs = path.join(absRoot, ...target.split("/"));
-      if (!fs.existsSync(targetAbs)) {
-        return {
-          diagnostics: [diag(target, LITHIFY_DIAG.noFileBlock, `${target} was not produced.`)],
-          escapeHatches: [],
-          missingExports: [],
-          missingDeclarations: [],
-        };
-      }
-      const content = fs.readFileSync(targetAbs, "utf8");
-      const integrity = checkIntegrity(from, originals[from]!, target, content);
-      const check = checker.checkFiles([target]);
-      if (integrity.ok && check.ok) return undefined;
-      const diagnostics: DiagnosticInfo[] = [];
-      if (!integrity.ok) {
-        diagnostics.push(
-          diag(
-            target,
-            LITHIFY_DIAG.missingDeclarations,
-            `Missing compared with the original: ${describeMissing(integrity.missingExports, integrity.missingDeclarations)}.`,
-          ),
-        );
-      }
-      diagnostics.push(...check.diagnostics);
-      return {
-        diagnostics,
-        escapeHatches: check.escapeHatches.map((h) => ({ kind: h.kind, line: h.line, column: h.column, text: h.text })),
-        missingExports: integrity.missingExports,
-        missingDeclarations: integrity.missingDeclarations,
-      };
-    };
+    const evaluate = (from: string): FailInfo | undefined =>
+      evaluateMigration({
+        checker,
+        absRoot,
+        from,
+        target: targets[from]!,
+        originalText: originals[from]!,
+        baseline: baselines[from] ?? [],
+      }).fail;
 
     // ---- Covering set + grouped repair rounds ----
     if (state === undefined || state.stepPosition !== "recipe") {
       let failed: Set<string>;
       if (state === undefined || state.stepPosition === "covering") {
-        failed = new Set(coveringSet);
+        failed = new Set(coveringSet.filter((p) => needsHuman[p] === undefined));
       } else {
         // Resumed mid-repair: use the failures the pending request was built
         // from, so the regenerated request matches it byte for byte.
@@ -225,7 +221,9 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
         if (state !== undefined) {
           state.stepPosition = round === 1 ? "covering" : "covering-repair";
           state.repairRound = round;
-          state.failing = Object.fromEntries(failedList.map((p) => [p, failing.get(p)!]).filter(([, v]) => v !== undefined));
+          state.failing = Object.fromEntries(
+            failedList.flatMap((p) => (failing.has(p) ? [[p, failing.get(p)!] as const] : [])),
+          );
         }
         saveState();
         const reply = await teacher.ask(request);
@@ -255,19 +253,28 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
             escapeHatches: info?.escapeHatches ?? [],
             missingExports: info?.missingExports ?? [],
             missingDeclarations: info?.missingDeclarations ?? [],
+            ...(info?.runtimeDiff !== undefined ? { runtimeDiff: info.runtimeDiff } : {}),
           });
           nextFailed.add(from);
         }
         failed = nextFailed;
       }
 
-      if (failed.size > 0) {
-        const details = [...failed]
-          .map((from) => `  ${targets[from]}: ${failing.get(from)?.diagnostics[0]?.message ?? "failed"}`)
-          .join("\n");
-        throw new Error(
-          `Covering-set files did not pass after ${maxRounds} round(s):\n${details}`,
-        );
+      // Repairs ran out: give those files up (needs-human, original
+      // restored) and re-check the rest, which may have relied on them.
+      let giveUp = [...failed];
+      while (giveUp.length > 0) {
+        for (const from of giveUp) {
+          needsHuman[from] = failing.get(from)?.diagnostics[0]?.message ?? "failed after repairs";
+        }
+        mergeRollback(restoredSoFar, guard.rollback(giveUp));
+        giveUp = coveringSet.filter((p) => needsHuman[p] === undefined && evaluate(p) !== undefined);
+      }
+
+      const passed = coveringSet.filter((p) => needsHuman[p] === undefined);
+      if (passed.length === 0) {
+        const details = coveringSet.map((from) => `  ${targets[from]}: ${needsHuman[from]}`).join("\n");
+        throw new Error(`Covering-set files did not pass after ${maxRounds} round(s):\n${details}`);
       }
       if (state !== undefined) {
         state.stepPosition = "recipe";
@@ -278,13 +285,14 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
       saveState();
     }
 
-    // ---- The recipe itself ----
-    const pairs: MigrationPair[] = coveringSet.map((p) => ({
+    // ---- The recipe itself, from the files that passed ----
+    const passed = coveringSet.filter((p) => needsHuman[p] === undefined);
+    const pairs: MigrationPair[] = passed.map((p) => ({
       path: p,
       before: originals[p]!,
       after: guard.readTarget(targets[p]!),
     }));
-    const patterns = [...new Set(coveringSet.flatMap((p) => analyzeSource(p, originals[p]!).patterns))].sort();
+    const patterns = [...new Set(passed.flatMap((p) => analyzeSource(p, originals[p]!).patterns))].sort();
     const recipeUser = recipeUserPrompt({ pairs, patterns, tokenBudget: config.recipeTokenBudget });
     let recipeText = (await teacher.ask(recipeRequest(recipeUser))).text;
     let tokenEstimate = estimateTokens(recipeText);
@@ -307,11 +315,20 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
     const recipePath = path.join(lithifyDir, "recipe.md");
     fs.writeFileSync(recipePath, withNewline, "utf8");
 
-    // ---- Behaviour check: report, never block ----
-    const runtime = coveringSet.map((from) =>
-      compareRuntime(from, originals[from]!, targets[from]!, guard.readTarget(targets[from]!)),
+    const runtime = new Map(
+      passed.map((from) => [
+        from,
+        evaluateMigration({
+          checker,
+          absRoot,
+          from,
+          target: targets[from]!,
+          originalText: originals[from]!,
+          baseline: baselines[from] ?? [],
+        }).runtime!,
+      ]),
     );
-    recordRuntimeChecks(lithifyDir, runtime);
+    recordRuntimeChecks(lithifyDir, [...runtime.values()]);
 
     if (state !== undefined) {
       state.stepPosition = "done";
@@ -322,14 +339,15 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
     return {
       repoRoot: absRoot,
       coveringSet,
-      files: coveringSet.map((from, i) => ({
+      files: coveringSet.map((from) => ({
         from,
         to: targets[from]!,
         attempts: attempts[from] ?? 1,
-        passed: true,
-        diagnostics: [],
-        escapeHatches: [],
-        runtime: runtime[i]!,
+        passed: needsHuman[from] === undefined,
+        diagnostics: needsHuman[from] === undefined ? [] : failing.get(from)?.diagnostics ?? [],
+        escapeHatches: needsHuman[from] === undefined ? [] : failing.get(from)?.escapeHatches ?? [],
+        ...(runtime.has(from) ? { runtime: runtime.get(from)! } : {}),
+        ...(needsHuman[from] !== undefined ? { needsHuman: needsHuman[from] } : {}),
       })),
       recipePath,
       recipeVersion: version,
@@ -342,7 +360,7 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
     // Outside changes: stop and change nothing (the run can be resumed once
     // the files are restored).
     if (err instanceof DriftError) throw err;
-    const rollback = guard.rollback();
+    const rollback = mergeRollback(restoredSoFar, guard.rollback());
     const archived = clearRunState(absRoot);
     const message = err instanceof Error ? err.message : String(err);
     throw new RecipeStepFailure(
@@ -358,6 +376,13 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
   } finally {
     checker.dispose();
   }
+}
+
+function mergeRollback(into: RollbackResult, add: RollbackResult): RollbackResult {
+  into.restored.push(...add.restored);
+  into.removed.push(...add.removed);
+  into.skipped.push(...add.skipped);
+  return into;
 }
 
 function coveringRequest(
@@ -399,6 +424,7 @@ function repairRequest(
       missingExports: info?.missingExports ?? [],
       missingDeclarations: info?.missingDeclarations ?? [],
       originalDeclarations: originalDeclarationText(from, originals[from]!, missing),
+      ...(info?.runtimeDiff !== undefined ? { runtimeDiff: info.runtimeDiff } : {}),
     };
   });
   const system = repairSystemPrompt();
@@ -477,7 +503,7 @@ function editCandidates(
   return candidates;
 }
 
-function recordRuntimeChecks(lithifyDir: string, checks: readonly RuntimeCheck[]): void {
+export function recordRuntimeChecks(lithifyDir: string, checks: readonly RuntimeCheck[]): void {
   const file = path.join(lithifyDir, RUNTIME_CHECK_FILE);
   let existing: Record<string, RuntimeCheck> = {};
   if (fs.existsSync(file)) {
@@ -488,23 +514,14 @@ function recordRuntimeChecks(lithifyDir: string, checks: readonly RuntimeCheck[]
     }
   }
   for (const check of checks) existing[check.from] = check;
+  fs.mkdirSync(lithifyDir, { recursive: true });
   fs.writeFileSync(file, JSON.stringify(existing, null, 2) + "\n", "utf8");
-}
-
-function describeMissing(exports: readonly string[], declarations: readonly string[]): string {
-  const parts: string[] = [];
-  if (exports.length > 0) parts.push(`exports ${exports.join(", ")}`);
-  if (declarations.length > 0) parts.push(`top-level declarations ${declarations.join(", ")}`);
-  return parts.join("; ");
-}
-
-function diag(file: string, code: number, message: string): DiagnosticInfo {
-  return { file, line: 0, column: 0, code, message };
 }
 
 function resultFromDoneState(absRoot: string, state: RunState): RecipeStepResult {
   const recipePath = path.join(absRoot, ".lithify", "recipe.md");
   const recipeText = fs.existsSync(recipePath) ? fs.readFileSync(recipePath, "utf8") : "";
+  const needsHuman = state.needsHuman ?? {};
   return {
     repoRoot: absRoot,
     coveringSet: state.coveringSet,
@@ -512,9 +529,10 @@ function resultFromDoneState(absRoot: string, state: RunState): RecipeStepResult
       from: p,
       to: state.targets[p]!,
       attempts: state.attempts[p] ?? 1,
-      passed: true,
+      passed: needsHuman[p] === undefined,
       diagnostics: [],
       escapeHatches: [],
+      ...(needsHuman[p] !== undefined ? { needsHuman: needsHuman[p] } : {}),
     })),
     recipePath,
     recipeVersion: nextRecipeVersion(absRoot) - 1,

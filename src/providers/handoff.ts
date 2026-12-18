@@ -33,6 +33,8 @@ export interface FailInfo {
   escapeHatches: Array<{ kind: string; line: number; column: number; text: string }>;
   missingExports: string[];
   missingDeclarations: string[];
+  /** Normalised runtime diff (original vs types-stripped), when it changed. */
+  runtimeDiff?: string[];
 }
 
 /** Persisted run state, so a handoff run survives interruption and resumes
@@ -47,8 +49,14 @@ export interface RunState {
   targets: Record<string, string>;
   /** from-path -> original source: deterministic requests, drift checks, rollback. */
   originals: Record<string, string>;
-  /** target-path -> sha256 of what Lithify wrote (drift checks, rollback). */
+  /** target-path -> content hash of what Lithify wrote (drift checks, rollback). */
   written: Record<string, string>;
+  /** from-path -> base64 of the original bytes (byte-for-byte restores). */
+  originalBytes?: Record<string, string>;
+  /** from-path -> importer diagnostics that existed before migration. */
+  importerBaseline?: Record<string, string[]>;
+  /** from-path -> why the file was given up on (restored to the original). */
+  needsHuman?: Record<string, string>;
   /** from-path -> repair rounds used so far. */
   attempts: Record<string, number>;
   /** from-path -> failure details the pending repair request was built from. */
