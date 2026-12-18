@@ -98,6 +98,27 @@ UI are also derived from these logs, which is what makes replay deterministic.
 If time runs short, cut from the end of this list, never from correctness.
 Nexus is milestone 4 on purpose — it must never be the part that gets cut.
 
+## Deliberate change from BRIEF.md: test files are not migrated by default
+
+BRIEF.md migrates every `.js`/`.jsx`/`.mjs`/`.cjs` file, tests included. This
+plan does not, by default:
+
+- Test files (`*.test.*`, `*.spec.*`, anything under `__tests__/`, `test/` or
+  `tests/`) are classified with `isTest: true` in `scan.json`.
+- They **stay in the scan and the import graph** (so the map, `importedBy` and
+  impact analysis are complete), but they are **left out of migration batches
+  and out of the covering set** unless `migrateTests` is `true` in
+  `lithify.config.json` (default `false`).
+- **Why:** unchanged tests are the behaviour check. They must keep running
+  against the migrated source exactly as they did before, so that the repo's
+  own test suite is an independent witness that runtime behaviour did not
+  change. Migrating the tests too would mean the checker is graded by tests
+  that Lithify rewrote in the same pass.
+- Tests that import migrated files keep working because Node-based test
+  commands are run with the `tsx` loader (`.js` specifiers resolve to `.ts`
+  files), and a pre-migration baseline of the test result is recorded so
+  failures that already existed are never blamed on Lithify.
+
 ## Standing rules
 
 - Ask the user before anything hard to change: licence, package name scope,

@@ -1,10 +1,10 @@
-import { describe, expect, it } from "vitest";
-import { orderBatches } from "../src/graph/order.ts";
-import { buildImportGraph, resolveSpecifier } from "../src/scan/importGraph.ts";
-import { discoverSourceFiles } from "../src/scan/discover.ts";
-import { analyzeSource } from "../src/scan/patterns.ts";
 import fs from "node:fs";
 import path from "node:path";
+import { describe, expect, it } from "vitest";
+import { orderBatches } from "../src/graph/order.ts";
+import { buildImportGraph } from "../src/scan/importGraph.ts";
+import { discoverSourceFiles } from "../src/scan/discover.ts";
+import { analyzeSource } from "../src/scan/patterns.ts";
 
 const FIXTURE = path.resolve("fixtures/demo-js");
 
@@ -22,47 +22,20 @@ function batchIndexByFile(batches: Array<{ depth: number; files: string[] }>): M
   return index;
 }
 
-describe("resolveSpecifier", () => {
-  const paths = new Set([
-    "src/lib/a.js",
-    "src/lib/b.jsx",
-    "src/lib/index.js",
-    "src/lib/c.cjs",
-  ]);
-
-  it("resolves exact relative paths", () => {
-    expect(resolveSpecifier("src/lib/a.js", "./b.jsx", paths)).toBe("src/lib/b.jsx");
-    expect(resolveSpecifier("src/lib/a.js", "../lib/c.cjs", paths)).toBe("src/lib/c.cjs");
-  });
-
-  it("resolves extensionless imports and index files", () => {
-    expect(resolveSpecifier("src/lib/a.js", "./b", paths)).toBe("src/lib/b.jsx");
-    expect(resolveSpecifier("src/lib/a.js", "./c", paths)).toBe("src/lib/c.cjs");
-    expect(resolveSpecifier("src/lib/a.js", ".", paths)).toBe("src/lib/index.js");
-  });
-
-  it("resolves bundler-style extension swaps (.js specifier to a .jsx file)", () => {
-    expect(resolveSpecifier("src/lib/a.js", "./b.js", paths)).toBe("src/lib/b.jsx");
-  });
-
-  it("returns undefined for unknown files", () => {
-    expect(resolveSpecifier("src/lib/a.js", "./missing.js", paths)).toBeUndefined();
-  });
-});
-
 describe("buildImportGraph", () => {
   it("ignores package imports and keeps local edges", () => {
-    const graph = buildImportGraph([
+    const graph = buildImportGraph("/nonexistent-repo", [
       { path: "src/a.js", specifiers: ["./b.js", "react", "node:fs"] },
       { path: "src/b.js", specifiers: [] },
     ]);
     expect([...(graph.edges.get("src/a.js") ?? [])]).toEqual(["src/b.js"]);
     expect([...(graph.edges.get("src/b.js") ?? [])]).toEqual([]);
     expect(graph.unresolved).toEqual([]);
+    expect(graph.assetImports).toEqual([]);
   });
 
   it("records unresolved relative imports instead of guessing", () => {
-    const graph = buildImportGraph([
+    const graph = buildImportGraph("/nonexistent-repo", [
       { path: "src/a.js", specifiers: ["./ghost.js"] },
     ]);
     expect(graph.unresolved).toEqual([{ from: "src/a.js", specifier: "./ghost.js" }]);
@@ -70,7 +43,7 @@ describe("buildImportGraph", () => {
   });
 
   it("never creates self-edges", () => {
-    const graph = buildImportGraph([
+    const graph = buildImportGraph("/nonexistent-repo", [
       { path: "src/a.js", specifiers: ["./a.js"] },
     ]);
     expect([...(graph.edges.get("src/a.js") ?? [])]).toEqual([]);
@@ -82,9 +55,10 @@ describe("buildImportGraph", () => {
       path: p,
       specifiers: analyzeSource(p, fs.readFileSync(path.join(FIXTURE, p), "utf8")).specifiers,
     }));
-    const graph = buildImportGraph(inputs);
+    const graph = buildImportGraph(FIXTURE, inputs);
 
     expect(graph.unresolved).toEqual([]);
+    expect(graph.assetImports).toEqual([]);
     expect([...(graph.edges.get("src/lib/cycle-a.js") ?? [])]).toEqual(["src/lib/cycle-b.js"]);
     expect([...(graph.edges.get("src/lib/cycle-b.js") ?? [])]).toEqual(["src/lib/cycle-a.js"]);
     expect([...(graph.edges.get("src/api/client.js") ?? [])].sort()).toEqual([
@@ -152,7 +126,6 @@ describe("orderBatches", () => {
     const one = orderBatches(edgesOf({ b: ["a"], a: [], c: ["a"], d: ["b", "c"] }));
     const two = orderBatches(edgesOf({ d: ["c", "b"], c: ["a"], a: [], b: ["a"] }));
     expect(two).toEqual(one);
-    // Same input twice gives identical output.
     expect(orderBatches(edgesOf({ b: ["a"], a: [], c: ["a"], d: ["b", "c"] }))).toEqual(one);
   });
 
@@ -162,7 +135,7 @@ describe("orderBatches", () => {
       path: p,
       specifiers: analyzeSource(p, fs.readFileSync(path.join(FIXTURE, p), "utf8")).specifiers,
     }));
-    const graph = buildImportGraph(inputs);
+    const graph = buildImportGraph(FIXTURE, inputs);
     const { batches, cycles } = orderBatches(graph.edges);
 
     // cycle-a.js and cycle-b.js land in one batch.

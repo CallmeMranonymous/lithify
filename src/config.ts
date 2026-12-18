@@ -43,6 +43,12 @@ export interface LithifyConfig {
   };
   /** Repair attempts per failing file before it is marked needs-human. */
   maxRepairAttempts: number;
+  /**
+   * Migrate test files too. Default false: tests stay in the scan and graph
+   * but are left out of migration batches and the covering set — unchanged
+   * tests are the behaviour check. (Deliberate change from BRIEF.md.)
+   */
+  migrateTests: boolean;
   /** Token budget for the recipe. */
   recipeTokenBudget: number;
   /** Number of files sampled for the all-teacher baseline estimate. */
@@ -100,6 +106,7 @@ export const DEFAULT_CONFIG: LithifyConfig = {
   timeoutMs: 120_000,
   retry: { maxRetries: 3, backoffMs: 1_000 },
   maxRepairAttempts: 2,
+  migrateTests: false,
   recipeTokenBudget: 3_000,
   baselineSampleSize: 10,
   uiPort: 4319,
@@ -216,6 +223,9 @@ function validateConfig(value: unknown): asserts value is LithifyConfig {
   }
   if ((value["concurrency"] as number) < 1) {
     throw new ConfigError("config.concurrency must be at least 1.");
+  }
+  if (typeof value["migrateTests"] !== "boolean") {
+    throw new ConfigError("config.migrateTests must be true or false.");
   }
   if (!isPlainObject(value["models"])) {
     throw new ConfigError("config.models must be an object.");

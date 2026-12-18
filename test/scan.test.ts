@@ -4,7 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { discoverSourceFiles } from "../src/scan/discover.ts";
 import { analyzeSource } from "../src/scan/patterns.ts";
-import { persistScan, scanRepo } from "../src/scan/scan.ts";
+import { formatScanSummary, persistScan, scanRepo } from "../src/scan/scan.ts";
 import type { PatternKey } from "../src/scan/types.ts";
 
 const FIXTURE = path.resolve("fixtures/demo-js");
@@ -54,6 +54,14 @@ describe("discoverSourceFiles", () => {
     write(tmpDir, "third_party/x.js");
     write(tmpDir, ".lithify/state.js");
     expect(discoverSourceFiles(tmpDir)).toEqual(["src/keep.js"]);
+  });
+
+  it("skips minified bundles (*.min.js)", () => {
+    write(tmpDir, "src/app.js");
+    write(tmpDir, "src/vendor.min.js");
+    write(tmpDir, "src/lib.min.mjs");
+    write(tmpDir, "src/min.js");
+    expect(discoverSourceFiles(tmpDir)).toEqual(["src/app.js", "src/min.js"]);
   });
 
   it("respects .gitignore rules at the root", () => {
@@ -179,6 +187,7 @@ describe("scanRepo on fixtures/demo-js", () => {
     const batchOf = new Map<string, number>();
     result.batches.forEach((b, i) => b.files.forEach((f) => batchOf.set(f, i)));
     for (const file of result.files) {
+      if (!batchOf.has(file.path)) continue; // test files are not batched by default
       for (const dep of file.imports) {
         const sameBatch = batchOf.get(dep) === batchOf.get(file.path);
         const bothInCycle = result.stats.cycles.some(
@@ -191,6 +200,28 @@ describe("scanRepo on fixtures/demo-js", () => {
         }
       }
     }
+  });
+
+  it("classifies the test file, keeps it in the graph but out of batches by default", () => {
+    const testFile = result.files.find((f) => f.path === "test/format.test.js")!;
+    expect(testFile.isTest).toBe(true);
+    expect(result.stats.testCount).toBe(1);
+    // Still in the graph: it imports the lib files and they list it as importer.
+    expect(testFile.imports.sort()).toEqual(["src/lib/format.js", "src/lib/math.js"]);
+    const format = result.files.find((f) => f.path === "src/lib/format.js")!;
+    expect(format.importedBy).toContain("test/format.test.js");
+    // Out of batches.
+    const batched = result.batches.flatMap((b) => b.files);
+    expect(batched).not.toContain("test/format.test.js");
+    expect(batched).toHaveLength(17);
+    expect(result.files.find((f) => f.path === "src/lib/math.js")!.isTest).toBe(false);
+  });
+
+  it("includes tests in batches when migrateTests is true", () => {
+    const withTests = scanRepo(FIXTURE, { migrateTests: true });
+    const batched = withTests.batches.flatMap((b) => b.files);
+    expect(batched).toContain("test/format.test.js");
+    expect(batched).toHaveLength(18);
   });
 
   it("records lines, clusters, imports and importedBy", () => {
@@ -226,5 +257,73 @@ describe("scanRepo on fixtures/demo-js", () => {
     const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as typeof scanned;
     expect(parsed.stats.cycles).toEqual([["src/lib/cycle-a.js", "src/lib/cycle-b.js"]]);
     expect(parsed.batches.length).toBeGreaterThan(1);
+    // Unresolved and asset imports are persisted too.
+    expect(parsed.unresolved).toEqual([]);
+    expect(parsed.assetImports).toEqual([]);
+  });
+});
+
+describe("unresolved imports and assets in scan output", () => {
+  function buildRepo(): void {
+    write(tmpDir, "src/app.jsx", [
+      'import "./style.css";',
+      'import logo from "./logo.svg";',
+      'import data from "./data.json";',
+      'import { missing } from "./ghost.js";',
+      "export function App() { return <img src={logo} />; }",
+    ].join("\n"));
+    write(tmpDir, "src/style.css", "body {}");
+    write(tmpDir, "src/logo.svg", "<svg/>");
+    write(tmpDir, "src/data.json", "{}");
+  }
+
+  it("records unresolved imports and asset imports separately", () => {
+    buildRepo();
+    const result = scanRepo(tmpDir);
+    expect(result.unresolved).toEqual([{ from: "src/app.jsx", specifier: "./ghost.js" }]);
+    expect(result.assetImports).toEqual([
+      { from: "src/app.jsx", specifier: "./style.css", extension: ".css" },
+      { from: "src/app.jsx", specifier: "./logo.svg", extension: ".svg" },
+      { from: "src/app.jsx", specifier: "./data.json", extension: ".json" },
+    ]);
+  });
+
+  it("persists them in scan.json and prints them in the summary", () => {
+    buildRepo();
+    const result = scanRepo(tmpDir);
+    const file = persistScan(result);
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as typeof result;
+    expect(parsed.unresolved).toEqual([{ from: "src/app.jsx", specifier: "./ghost.js" }]);
+    expect(parsed.assetImports).toHaveLength(3);
+
+    const summary = formatScanSummary(result);
+    expect(summary).toContain("Unresolved imports (1):");
+    expect(summary).toContain("src/app.jsx -> ./ghost.js");
+    expect(summary).toContain("Asset imports (3, not errors):");
+    expect(summary).toContain("src/app.jsx -> ./style.css");
+  });
+});
+
+describe("syntax errors", () => {
+  it("reports files with syntax errors in scan.json and the summary", () => {
+    write(tmpDir, "src/ok.js", "export const ok = 1;\n");
+    write(tmpDir, "src/broken.js", "export function broken( {\n  return 1;\n}\n");
+    const result = scanRepo(tmpDir);
+
+    const broken = result.files.find((f) => f.path === "src/broken.js")!;
+    const ok = result.files.find((f) => f.path === "src/ok.js")!;
+    expect(broken.syntaxErrors.length).toBeGreaterThan(0);
+    expect(broken.syntaxErrors[0]).toMatch(/^1:\d+ TS\d+:/);
+    expect(ok.syntaxErrors).toEqual([]);
+    expect(result.stats.syntaxErrorFiles).toEqual(["src/broken.js"]);
+
+    const file = persistScan(result);
+    const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as typeof result;
+    expect(parsed.stats.syntaxErrorFiles).toEqual(["src/broken.js"]);
+    expect(parsed.files.find((f) => f.path === "src/broken.js")!.syntaxErrors.length).toBeGreaterThan(0);
+
+    const summary = formatScanSummary(result);
+    expect(summary).toContain("Syntax errors (1 file(s)):");
+    expect(summary).toContain("src/broken.js: 1:");
   });
 });

@@ -35,21 +35,34 @@ export {
   discoverSourceFiles,
   SOURCE_EXTENSIONS,
 } from "./scan/discover.ts";
-export { buildImportGraph, resolveSpecifier } from "./scan/importGraph.ts";
+export { buildImportGraph } from "./scan/importGraph.ts";
 export type { GraphInputFile, ImportGraph } from "./scan/importGraph.ts";
+export {
+  ASSET_EXTENSIONS,
+  createResolver,
+  loadResolutionOptions,
+  resolvePackageImport,
+} from "./scan/resolver.ts";
+export type { ResolvedImport, Resolver } from "./scan/resolver.ts";
 export { analyzeSource, scriptKindFor } from "./scan/patterns.ts";
 export type { SourceAnalysis } from "./scan/patterns.ts";
+export { isTestFile } from "./scan/testFiles.ts";
 export { formatScanSummary, persistScan, scanRepo } from "./scan/scan.ts";
+export type { ScanOptions } from "./scan/scan.ts";
 export { orderBatches } from "./graph/order.ts";
 export type { OrderResult } from "./graph/order.ts";
 export { PATTERN_KEYS, SCAN_DIR, SCAN_FILE } from "./scan/types.ts";
 export type {
+  AssetImportRef,
   Batch,
+  ImportRef,
   PatternKey,
   ScanFile,
   ScanResult,
   ScanStats,
 } from "./scan/types.ts";
+export { detectRepoKind } from "./check/repoKind.ts";
+export type { RepoKind } from "./check/repoKind.ts";
 export type {
   CallLogEntry,
   CompleteRequest,

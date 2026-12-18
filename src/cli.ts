@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ProviderName } from "./config.ts";
+import { CONFIG_FILE_NAME, loadConfig } from "./config.ts";
 import { formatScanSummary, persistScan, scanRepo } from "./scan/scan.ts";
 
 interface ParsedArgs {
@@ -141,7 +142,12 @@ function runScan(target: string): number {
     return 1;
   }
   try {
-    const result = scanRepo(repoRoot);
+    // Config: the target repo's lithify.config.json if present, else cwd's.
+    const repoConfig = path.join(repoRoot, CONFIG_FILE_NAME);
+    const config = loadConfig({
+      dir: fs.existsSync(repoConfig) ? repoRoot : process.cwd(),
+    });
+    const result = scanRepo(repoRoot, { migrateTests: config.migrateTests });
     const scanFile = persistScan(result);
     process.stdout.write(formatScanSummary(result));
     process.stdout.write(`\nWrote ${scanFile}\n`);

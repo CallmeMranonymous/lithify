@@ -10,6 +10,9 @@ export const SOURCE_EXTENSIONS: ReadonlySet<string> = new Set([
   ".cjs",
 ]);
 
+/** Minified bundles (*.min.js and friends) are generated, never migrated. */
+const MINIFIED_FILE = /\.min\.[cm]?jsx?$/i;
+
 /** Directories that are never scanned: dependencies, vendored code, build
  *  output, and Lithify's own state directory. */
 const SKIPPED_DIRS: ReadonlySet<string> = new Set([
@@ -75,6 +78,7 @@ function walk(absDir: string, relDir: string, parentLayers: readonly IgnoreLayer
     } else if (dirent.isFile()) {
       const ext = path.posix.extname(dirent.name);
       if (!SOURCE_EXTENSIONS.has(ext)) continue;
+      if (MINIFIED_FILE.test(dirent.name)) continue;
       if (isIgnored(layers, rel, false)) continue;
       found.push(rel);
     }
