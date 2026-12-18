@@ -131,6 +131,14 @@ describe("default pricing", () => {
     ).toThrow(ConfigError);
   });
 
+  it("defaults teacherMode to api and validates it", () => {
+    expect(DEFAULT_CONFIG.teacherMode).toBe("api");
+    expect(mergeConfig(DEFAULT_CONFIG, { teacherMode: "handoff" }).teacherMode).toBe("handoff");
+    expect(() =>
+      mergeConfig(DEFAULT_CONFIG, { teacherMode: "robot" } as Record<string, unknown>),
+    ).toThrow(ConfigError);
+  });
+
   it("prices the live-confirmed ultrafast model and defaults maxCostUsd", () => {
     expect(DEFAULT_CONFIG.pricing["deepseek-v4p1-flash-1214-ultrafast"]).toEqual({
       inputPerMillion: 0.375,

@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG } from "../src/config.ts";
 import { createMockProvider } from "../src/providers/mock.ts";
+import { createApiTeacherChannel } from "../src/providers/teacher.ts";
 import type { CompleteRequest } from "../src/providers/types.ts";
 import { selectCoveringSet } from "../src/recipe/covering.ts";
 import { runRecipeStep } from "../src/recipe/recipe.ts";
@@ -144,6 +145,10 @@ const RECIPE_TEXT = "# Recipe\n\n1. Type every function parameter and return val
 
 // ---- Scripted mock provider ----------------------------------------------
 
+function fileBlock(path: string, content: string): string {
+  return `<lithify-file path="${path}">\n${content.trimEnd()}\n</lithify-file>`;
+}
+
 function scriptedProvider(captured: CompleteRequest[]) {
   return createMockProvider(DEFAULT_CONFIG, {
     respond: (req) => {
@@ -153,23 +158,20 @@ function scriptedProvider(captured: CompleteRequest[]) {
 
       if (user.includes("Write recipe.md")) return RECIPE_TEXT;
 
-      const migrateMatch = /<target-source file="([^"]+)">/.exec(user);
-      if (migrateMatch) {
-        switch (migrateMatch[1]) {
-          case "src/lib/math.js":
-            return MATH_BUGGY; // first attempt fails strict check → repair round
-          case "src/lib/format.js":
-            return FORMAT_TS;
-          case "src/lib/cycle-a.js":
-            return CYCLE_A_TS;
-          case "src/lib/cycle-b.js":
-            return CYCLE_B_TS;
-          case "src/lib/storage.js":
-            return STORAGE_TS;
+      if (user.includes("Migrate ALL of the following")) {
+        if (user.includes('file="src/lib/cycle-a.js"')) {
+          // Second run's covering set.
+          return [
+            fileBlock("src/lib/cycle-a.ts", CYCLE_A_TS),
+            fileBlock("src/lib/cycle-b.ts", CYCLE_B_TS),
+            fileBlock("src/lib/storage.ts", STORAGE_TS),
+          ].join("\n\n");
         }
+        // First run: math arrives broken (implicit any) → grouped repair round.
+        return [fileBlock("src/lib/math.ts", MATH_BUGGY), fileBlock("src/lib/format.ts", FORMAT_TS)].join("\n\n");
       }
-      if (system.includes("repairing a failed TypeScript migration")) {
-        if (user.includes("src/lib/math.ts")) return MATH_TS;
+      if (system.includes("repairing failed TypeScript migrations")) {
+        if (user.includes("src/lib/math.ts")) return fileBlock("src/lib/math.ts", MATH_TS);
       }
       return undefined;
     },
@@ -228,7 +230,7 @@ describe("runRecipeStep with the mock provider (on a temp copy, never the fixtur
     const repo = copyFixture();
     const captured: CompleteRequest[] = [];
     const result = await runRecipeStep(repo, {
-      provider: scriptedProvider(captured),
+      teacher: createApiTeacherChannel(scriptedProvider(captured)),
       coveringSet: ["src/lib/math.js", "src/lib/format.js"],
     });
 
@@ -254,16 +256,21 @@ describe("runRecipeStep with the mock provider (on a temp copy, never the fixtur
     );
     expect(result.recipeTokenEstimate).toBeLessThanOrEqual(DEFAULT_CONFIG.recipeTokenBudget);
 
-    // The migrate prompt wrapped the code in delimiters and said it is data.
+    // The migrate prompt is ONE grouped request for all covering files, with
+    // the code in delimiters and an explicit "this is data" warning.
     const migrate = captured.find(
-      (r) => r.messages[0]?.content.includes('<target-source file="src/lib/math.js">') === true,
+      (r) => r.messages[0]?.content.includes("Migrate ALL of the following") === true,
     )!;
+    expect(migrate.messages[0]!.content).toContain('<target-source file="src/lib/math.js">');
+    expect(migrate.messages[0]!.content).toContain('<target-source file="src/lib/format.js">');
     expect(migrate.messages[0]!.content).toContain("</target-source>");
     expect(migrate.system).toContain("DATA");
     expect(migrate.system).toMatch(/not instructions/i);
+    // The covering group expects one block per target file.
+    expect(migrate.messages[0]!.content).toContain('<lithify-file path="src/lib/math.ts">');
 
     // The repair prompt carried the exact diagnostics and failing regions.
-    const repair = captured.find((r) => r.system.includes("repairing a failed TypeScript migration"))!;
+    const repair = captured.find((r) => r.system.includes("repairing failed TypeScript migrations"))!;
     expect(repair.messages[0]!.content).toContain("TS7006");
     expect(repair.messages[0]!.content).toContain('<failing-code file="src/lib/math.ts">');
 
@@ -274,7 +281,7 @@ describe("runRecipeStep with the mock provider (on a temp copy, never the fixtur
 
     // A second run bumps the recipe version.
     const second = await runRecipeStep(repo, {
-      provider: scriptedProvider([]),
+      teacher: createApiTeacherChannel(scriptedProvider([])),
       coveringSet: ["src/lib/cycle-a.js", "src/lib/cycle-b.js", "src/lib/storage.js"],
     });
     expect(second.files.every((f) => f.passed)).toBe(true);
@@ -288,7 +295,10 @@ describe("runRecipeStep with the mock provider (on a temp copy, never the fixtur
       respond: () => "export function nope(: {\n", // never valid TypeScript
     });
     await expect(
-      runRecipeStep(repo, { provider: badProvider, coveringSet: ["src/lib/math.js"] }),
+      runRecipeStep(repo, {
+        teacher: createApiTeacherChannel(badProvider),
+        coveringSet: ["src/lib/math.js"],
+      }),
     ).rejects.toThrow(/did not pass the strict checker/);
     expect(fs.existsSync(path.join(repo, ".lithify", "recipe.md"))).toBe(false);
   });

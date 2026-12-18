@@ -11,8 +11,10 @@ export interface CallLogEntry {
   cacheReadTokens?: number | undefined;
   cacheWriteTokens?: number | undefined;
   costUsd: number | null;
-  costSource?: "api" | "config" | "unpriced" | undefined;
+  costSource?: "api" | "config" | "unpriced" | "handoff-estimate" | undefined;
   modelClass?: "open" | "closed" | undefined;
+  /** "handoff" marks teacher work done by a person, not a real API charge. */
+  mode?: "api" | "handoff" | undefined;
   latencyMs: number;
   /** Target-repo file the call was made for, when known. */
   file?: string | undefined;

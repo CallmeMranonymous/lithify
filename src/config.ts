@@ -3,6 +3,16 @@ import path from "node:path";
 
 export type ProviderName = "nexus" | "direct" | "mock";
 
+/**
+ * How teacher work happens.
+ * - "api": model calls through the configured provider (default).
+ * - "handoff": a person does the teacher work in their own interactive
+ *   Claude Code session. Lithify writes request files, waits, and validates
+ *   response files — it never reads, stores or uses Claude login credentials,
+ *   and never launches the claude CLI itself. Student calls are unchanged.
+ */
+export type TeacherMode = "api" | "handoff";
+
 export interface ModelPricing {
   /** USD per million fresh (uncached) input tokens. */
   inputPerMillion: number;
@@ -29,6 +39,7 @@ export interface ModelIds {
 
 export interface LithifyConfig {
   provider: ProviderName;
+  teacherMode: TeacherMode;
   models: ModelIds;
   /** USD prices per million tokens, keyed by the model ID reported in responses. */
   pricing: Record<string, ModelPricing>;
@@ -70,6 +81,7 @@ export const CONFIG_FILE_NAME = "lithify.config.json";
 
 export const DEFAULT_CONFIG: LithifyConfig = {
   provider: "nexus",
+  teacherMode: "api",
   models: {
     nexusStudent: "auto",
     nexusTeacher: "claude-sonnet-5-5",
@@ -217,6 +229,12 @@ function validateConfig(value: unknown): asserts value is LithifyConfig {
   if (typeof value["provider"] !== "string" || !providers.includes(value["provider"])) {
     throw new ConfigError(
       `config.provider must be one of ${providers.join(", ")} (got ${JSON.stringify(value["provider"])}).`,
+    );
+  }
+  const teacherModes: readonly string[] = ["api", "handoff"];
+  if (typeof value["teacherMode"] !== "string" || !teacherModes.includes(value["teacherMode"])) {
+    throw new ConfigError(
+      `config.teacherMode must be one of ${teacherModes.join(", ")} (got ${JSON.stringify(value["teacherMode"])}).`,
     );
   }
   const positiveInts = [

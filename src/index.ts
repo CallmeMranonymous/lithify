@@ -14,6 +14,7 @@ export type {
   ModelIds,
   ModelPricing,
   ProviderName,
+  TeacherMode,
 } from "./config.ts";
 export {
   appendCall,
@@ -53,12 +54,16 @@ export type {
   RecipeStepResult,
 } from "./recipe/recipe.ts";
 export {
-  migrateSystemPrompt,
-  migrateUserPrompt,
+  coveringSystemPrompt,
+  coveringUserPrompt,
   TARGET_SOURCE_CLOSE,
   TARGET_SOURCE_OPEN,
+  TEACHER_FILE_CLOSE,
+  TEACHER_FILE_OPEN,
 } from "./prompts/migrate.ts";
+export type { CoveringFileInput } from "./prompts/migrate.ts";
 export { repairSystemPrompt, repairUserPrompt } from "./prompts/repair.ts";
+export type { RepairFileInput } from "./prompts/repair.ts";
 export { recipeSystemPrompt, recipeUserPrompt } from "./prompts/recipe.ts";
 export {
   discoverSourceFiles,
@@ -152,3 +157,26 @@ export type {
   Msg,
   ProviderOptions,
 } from "./providers/index.ts";
+export { createApiTeacherChannel } from "./providers/teacher.ts";
+export type {
+  TeacherChannel,
+  TeacherReply,
+  TeacherRequest,
+  TeacherRequestKind,
+} from "./providers/teacher.ts";
+export {
+  HANDOFF_EXIT_CODE,
+  TeacherHandoffInterrupt,
+  createHandoffTeacherChannel,
+} from "./providers/handoff.ts";
+export type { HandoffTeacherOptions, PendingRequest, RunState } from "./providers/handoff.ts";
+export {
+  parseTeacherBlocks,
+  parseTeacherResponse,
+  stripCodeFence,
+} from "./providers/teacherResponse.ts";
+export type {
+  ParsedTeacherResponse,
+  ParseTeacherResponseResult,
+  TeacherFileBlock,
+} from "./providers/teacherResponse.ts";
