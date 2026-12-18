@@ -124,6 +124,79 @@ export function learnRules(
   return { decisions, newVersion };
 }
 
+/**
+ * On resume / continue, before any student call: rules last logged as
+ * "conflict" are judged again with the current conflict check, but only
+ * those whose teaching files still pass (`passedFiles`). Rules that now
+ * pass are added in ONE new recipe version, under the same duplicate and
+ * token-budget checks as learnRules; each new outcome ("added",
+ * "duplicate", "budget") is logged. A rule that still conflicts gets no new
+ * entry, and a rule is never added twice (a rule already in the recipe or
+ * already logged as added is a duplicate).
+ */
+export function rejudgeConflicts(
+  absRoot: string,
+  passedFiles: readonly string[],
+  config: Pick<LithifyConfig, "recipeTokenBudget">,
+  now: Date = new Date(),
+): { decisions: RuleDecision[]; newVersion: number | undefined } {
+  const log = readRuleDecisions(absRoot);
+  // The latest decision per rule decides whether it is still a conflict.
+  const latest = new Map<string, RuleDecision>();
+  const taught = new Map<string, Set<string>>();
+  for (const d of log) {
+    const key = normalizeRule(d.rule);
+    latest.set(key, d);
+    if (d.outcome === "conflict") {
+      const files = taught.get(key) ?? new Set<string>();
+      for (const f of d.taughtBy) files.add(f);
+      taught.set(key, files);
+    }
+  }
+  const everAdded = log.filter((d) => d.outcome === "added").map((d) => normalizeRule(d.rule));
+  const passed = new Set(passedFiles);
+
+  const { text, version } = currentRecipe(absRoot);
+  const known = [...existingRules(text).map(normalizeRule), ...everAdded];
+  const decisions: RuleDecision[] = [];
+  let draft = text;
+  let added = 0;
+  for (const [key, last] of latest) {
+    if (last.outcome !== "conflict") continue;
+    const taughtBy = [...(taught.get(key) ?? [])].filter((f) => passed.has(f)).sort();
+    if (taughtBy.length === 0) continue;
+    if (conflictsWithTypesOnly(last.rule) !== undefined) continue;
+    const decide = (outcome: RuleOutcome, reason: string, extra: Partial<RuleDecision> = {}) =>
+      decisions.push({ rule: last.rule, outcome, taughtBy, reason, decidedAt: now.toISOString(), ...extra });
+    if (known.some((k) => isDuplicate(k, key))) {
+      decide("duplicate", "re-judged: no longer a conflict, but the recipe already has this rule");
+      continue;
+    }
+    const candidate = appendLearnedRule(draft, last.rule, taughtBy, version + 1);
+    if (estimateTokens(candidate) > config.recipeTokenBudget) {
+      decide("budget", `re-judged: no longer a conflict, but would exceed the recipe token budget (${config.recipeTokenBudget})`);
+      continue;
+    }
+    draft = candidate;
+    known.push(key);
+    added += 1;
+    decide("added", "re-judged on resume: no longer conflicts with the types-only rule; its repair passed", {
+      version: version + 1,
+    });
+  }
+
+  let newVersion: number | undefined;
+  if (added > 0) {
+    newVersion = version + 1;
+    const lithifyDir = path.join(absRoot, ".lithify");
+    const out = draft.endsWith("\n") ? draft : `${draft}\n`;
+    fs.writeFileSync(path.join(lithifyDir, `recipe.v${newVersion}.md`), out, "utf8");
+    fs.writeFileSync(path.join(lithifyDir, "recipe.md"), out, "utf8");
+  }
+  if (decisions.length > 0) appendDecisions(absRoot, decisions);
+  return { decisions, newVersion };
+}
+
 export function readRuleDecisions(absRoot: string): RuleDecision[] {
   const file = path.join(absRoot, RULES_LOG);
   if (!fs.existsSync(file)) return [];
@@ -197,11 +270,39 @@ export function conflictsWithTypesOnly(rule: string): string | undefined {
     [/\b(?:use|allow|prefer|cast(?: to| with)?|fall back to|add)\s+`?(?:any|as any|as unknown as|@ts-ignore|@ts-expect-error|@ts-nocheck)\b/i, "allows an escape hatch"],
   ];
   for (const [re, why] of patterns) {
-    const match = re.exec(rule);
-    if (match === null) continue;
-    const before = rule.slice(Math.max(0, match.index - 24), match.index).toLowerCase();
-    if (/\b(?:not|never|no|don't|do not|avoid|without)\b[^.]*$/.test(before)) continue;
-    return why;
+    const global = new RegExp(re.source, re.flags.includes("g") ? re.flags : `${re.flags}g`);
+    for (const match of rule.matchAll(global)) {
+      if (!isNegated(rule, match.index)) return why;
+    }
   }
   return undefined;
+}
+
+const NEGATION = /\b(?:not|never|no|nor|neither|don't|doesn't|mustn't|shouldn't|can't|cannot|won't|avoid|without|instead of|rather than)\b/i;
+
+/**
+ * Whether the instruction at `index` is governed by a negation earlier in
+ * the same clause: "never retype, normalise or \"simplify\" them" negates
+ * every item of the list. A negation does not reach into a later clause:
+ * clauses end at `;`, `:`, a sentence end (not "e.g." / "i.e."), or a
+ * contrast/sequence word ("but", "then", "instead", "however", …).
+ */
+export function isNegated(rule: string, index: number): boolean {
+  return NEGATION.test(rule.slice(clauseStart(rule, index), index));
+}
+
+function clauseStart(rule: string, index: number): number {
+  const before = rule.slice(0, index);
+  let start = 0;
+  const boundaries =
+    /[;:!?]|\.(?=\s+[A-Z]|\s*$)|\b(?:but|then|instead(?!\s+of\b)|however|otherwise|rather(?!\s+than\b)|whereas|except)\b/gi;
+  for (const m of before.matchAll(boundaries)) {
+    if (m[0] === ".") {
+      // Abbreviations are not sentence ends.
+      const word = /(?:^|[\s(])((?:[a-z]\.)*[a-z]+)$/i.exec(before.slice(0, m.index))?.[1]?.toLowerCase() ?? "";
+      if (["e.g", "i.e", "etc", "vs", "cf"].includes(word)) continue;
+    }
+    start = m.index + m[0].length;
+  }
+  return start;
 }

@@ -8,6 +8,7 @@ import {
   RUNTIME_DIFF_CLOSE,
   RUNTIME_DIFF_OPEN,
   extractRegions,
+  runtimeDiffLines,
 } from "./repair.ts";
 import type { DiagnosticLike, EscapeHatchLike } from "./repair.ts";
 import { IMPORT_CONTEXT_CLOSE, IMPORT_CONTEXT_OPEN, RECIPE_CLOSE, RECIPE_OPEN } from "./student.ts";
@@ -31,6 +32,10 @@ export interface BatchRepairInput {
   unusableReason?: string;
   /** The student's failed version (edit mode). */
   failedVersion?: string;
+  /** How the failed version is shown: in full (default), or — when the
+   *  full version would push a single-file request over the size limit —
+   *  only the regions around every error and every runtime difference. */
+  failedVersionView?: "full" | "regions";
   diagnostics: readonly DiagnosticLike[];
   escapeHatches: readonly EscapeHatchLike[];
   missingExports?: readonly string[];
@@ -100,13 +105,23 @@ export function batchRepairUserPrompt(files: readonly BatchRepairInput[], recipe
     parts.push("Original JavaScript:");
     parts.push(`${TARGET_SOURCE_OPEN} file="${file.from}">`, file.original, TARGET_SOURCE_CLOSE);
     if (file.mode === "edit" && file.failedVersion !== undefined) {
-      parts.push("The student's failed version (verbatim — copy SEARCH texts from here exactly):");
-      const lines = [
-        ...file.diagnostics.map((d) => d.line).filter((l) => l > 0),
-        ...file.escapeHatches.map((h) => h.line),
-      ];
-      for (const region of extractRegions(file.failedVersion, { lines, includeEnd: missingExports.length + missingDeclarations.length > 0 })) {
-        parts.push(`${FAILING_CODE_OPEN} file="${file.target}" lines="${region.from}-${region.to}">`, region.text, FAILING_CODE_CLOSE);
+      const all = file.failedVersion.split(/\r?\n/);
+      if (file.failedVersionView === "regions") {
+        parts.push(
+          "The student's failed version is too large to show whole; these are the regions around every error and " +
+            "runtime difference (verbatim — copy SEARCH texts from here exactly):",
+        );
+        const lines = [
+          ...file.diagnostics.map((d) => d.line).filter((l) => l > 0),
+          ...file.escapeHatches.map((h) => h.line),
+          ...runtimeDiffLines(file.failedVersion, file.runtimeDiff ?? []),
+        ];
+        for (const region of extractRegions(file.failedVersion, { lines, includeEnd: missingExports.length + missingDeclarations.length > 0 })) {
+          parts.push(`${FAILING_CODE_OPEN} file="${file.target}" lines="${region.from}-${region.to}">`, region.text, FAILING_CODE_CLOSE);
+        }
+      } else {
+        parts.push("The student's failed version, in full (verbatim — copy SEARCH texts from here exactly):");
+        parts.push(`${FAILING_CODE_OPEN} file="${file.target}" lines="1-${all.length}">`, file.failedVersion, FAILING_CODE_CLOSE);
       }
     }
     parts.push("");

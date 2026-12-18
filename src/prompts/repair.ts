@@ -180,6 +180,49 @@ export function extractRegions(
   return regions;
 }
 
+const WIRING_DIFF = /^(?:imports:|import |export |export \* from:|import order:)/;
+const MODULE_LINE = /^\s*(?:import\b|export\b)|\brequire\s*\(|\bmodule\.exports\b|^\s*exports\./;
+
+/**
+ * Lines of `source` (the student's failed version, 1-based) that a runtime
+ * diff refers to. The diff is of normalised, type-stripped code, so each
+ * diff line is located by its identifiers and literals: the best-matching
+ * source line(s) are returned. Module-wiring diffs (imports, exports,
+ * import order) point at the file's import/export/require lines.
+ */
+export function runtimeDiffLines(source: string, diff: readonly string[]): number[] {
+  const lines = source.split(/\r?\n/);
+  const tokensOf = (text: string): string[] => text.match(/[A-Za-z_$][\w$]*|\d[\w.]*|"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'/g) ?? [];
+  const lineTokens = lines.map((l) => new Set(tokensOf(l).map((t) => t.replace(/^'(.*)'$/, '"$1"'))));
+  const found = new Set<number>();
+  for (const raw of diff) {
+    const text = raw.replace(/^[-+] /, "");
+    if (WIRING_DIFF.test(text)) {
+      lines.forEach((l, i) => {
+        if (MODULE_LINE.test(l)) found.add(i + 1);
+      });
+      continue;
+    }
+    const tokens = [...new Set(tokensOf(text).map((t) => t.replace(/^'(.*)'$/, '"$1"')))];
+    if (tokens.length === 0) continue;
+    let best = 0;
+    let bestLines: number[] = [];
+    lineTokens.forEach((set, i) => {
+      let shared = 0;
+      for (const t of tokens) if (set.has(t)) shared += 1;
+      const score = shared / tokens.length;
+      if (score > best) {
+        best = score;
+        bestLines = [i + 1];
+      } else if (score === best && score > 0) {
+        bestLines.push(i + 1);
+      }
+    });
+    if (best >= 0.5) for (const l of bestLines.slice(0, 3)) found.add(l);
+  }
+  return [...found].sort((a, b) => a - b);
+}
+
 function region(lines: readonly string[], from: number, to: number): CodeRegion {
   return { from, to, text: lines.slice(from - 1, to).join("\n") };
 }

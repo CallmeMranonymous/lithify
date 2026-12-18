@@ -20,7 +20,7 @@ import type { TeacherChannel } from "../providers/teacher.ts";
 import { parseTeacherBlocks, stripCodeFence } from "../providers/teacherResponse.ts";
 import type { CompleteResponse, ModelProvider } from "../providers/types.ts";
 import { studentSystemPrompt, studentUserPrompt } from "../prompts/student.ts";
-import { currentRecipe } from "../recipe/learn.ts";
+import { currentRecipe, rejudgeConflicts } from "../recipe/learn.ts";
 import { recordRuntimeChecks, runRecipeStep } from "../recipe/recipe.ts";
 import { repairFailedFiles, unusableReason } from "../repair/batchRepair.ts";
 import { scanRepo } from "../scan/scan.ts";
@@ -96,6 +96,7 @@ export async function runPipeline(repoRoot: string, options: PipelineOptions): P
     progress(`Created branch ${state.branch} (from ${state.baseBranch} @ ${state.baseCommit.slice(0, 8)}).`);
   } else {
     checkResumable(absRoot, state);
+    if (state.recipeDone) rejudgeLoggedConflicts(absRoot, state, config, now(), progress);
     recheckCandidates = options.repairOnly === true || !state.done;
     if (state.done && options.repairOnly !== true) {
       if (options.continueRun !== true) {
@@ -180,6 +181,27 @@ function startFresh(absRoot: string, options: PipelineOptions, now: () => Date):
   };
   writePipelineState(absRoot, state);
   return state;
+}
+
+/** Resume / continue: rules once rejected as "conflict" are judged again
+ *  (the conflict check may have been fixed since). Runs before any student
+ *  call, so the next attempts already see the new recipe version. */
+function rejudgeLoggedConflicts(
+  absRoot: string,
+  state: PipelineState,
+  config: LithifyConfig,
+  at: Date,
+  progress: (m: string) => void,
+): void {
+  const passed = [
+    ...Object.values(state.files).filter((r) => MIGRATED.has(r.status)).map((r) => r.target),
+    ...Object.values(state.coveringTargets),
+  ];
+  const result = rejudgeConflicts(absRoot, passed, config, at);
+  if (result.newVersion !== undefined) {
+    const added = result.decisions.filter((d) => d.outcome === "added").length;
+    progress(`Recipe v${result.newVersion}: ${added} rule(s) re-judged and added (earlier logged as conflicts).`);
+  }
 }
 
 function checkResumable(absRoot: string, state: PipelineState): void {

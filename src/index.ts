@@ -222,6 +222,8 @@ export { readPendingRequest } from "./providers/handoff.ts";
 export {
   currentRecipe,
   learnRules,
+  rejudgeConflicts,
+  isNegated,
   readRuleDecisions,
 } from "./recipe/learn.ts";
 export type { RuleDecision, RuleOutcome, RuleProposal } from "./recipe/learn.ts";

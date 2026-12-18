@@ -338,7 +338,7 @@ Button.defaultProps = {
     expect(guard.status).toBe("runtime changed");
     const imp = compareRuntime("a.js", 'import { b } from "./b.js";\nexport const a = b;\n', "a.ts", 'import { b } from "./c.js";\nexport const a: number = b;\n');
     expect(imp.status).toBe("runtime changed");
-    expect(imp.diff).toEqual(["- imports: ./b", "+ imports: ./c"]);
+    expect(imp.diff).toEqual(["- imports: ./b", "+ imports: ./c", "- import b from ./b b", "+ import b from ./c b"]);
   });
 
   it("recipe: a runtime change is sent to repair with the diff; if it still differs the file is needs-human and restored", async () => {

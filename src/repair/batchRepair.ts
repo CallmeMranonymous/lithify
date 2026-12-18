@@ -288,7 +288,7 @@ function recheckSavedCandidates(
 
 /** Split failed files into repair requests: at most 8 files and ~60 KB each.
  *  A single larger file gets a request of its own. */
-function splitRepairGroups(
+export function splitRepairGroups(
   absRoot: string,
   records: readonly FileRecord[],
 ): Array<{ records: FileRecord[]; inputs: BatchRepairInput[] }> {
@@ -298,6 +298,15 @@ function splitRepairGroups(
   let current: { records: FileRecord[]; inputs: BatchRepairInput[] } = { records: [], inputs: [] };
   for (const rec of records) {
     const input = repairInput(absRoot, rec);
+    // The failed version is shown in full unless that alone would push a
+    // single-file request over the size limit.
+    if (
+      input.mode === "edit" &&
+      input.failedVersion !== undefined &&
+      Buffer.byteLength(`${system}\n${batchRepairUserPrompt([input], recipe)}`, "utf8") > MAX_REPAIR_REQUEST_BYTES
+    ) {
+      input.failedVersionView = "regions";
+    }
     const nextInputs = [...current.inputs, input];
     const bytes = Buffer.byteLength(`${system}\n${batchRepairUserPrompt(nextInputs, recipe)}`, "utf8");
     const tooMany = nextInputs.length > MAX_REPAIR_FILES_PER_REQUEST;
