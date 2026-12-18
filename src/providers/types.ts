@@ -15,8 +15,15 @@ export interface CompleteRequest {
 export interface CompleteResponse {
   text: string;
   modelUsed: string;
+  /**
+   * Fresh (uncached) input tokens, excluding cache reads and writes —
+   * providers must normalise their usage to this convention
+   * (see `fromAnthropicUsage` / `fromOpenAIUsage`).
+   */
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   costUsd: number | null;
 }
 

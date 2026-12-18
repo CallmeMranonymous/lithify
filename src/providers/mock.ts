@@ -46,7 +46,14 @@ export function createMockProvider(
         modelUsed,
         inputTokens,
         outputTokens,
-        costUsd: computeCost(config.pricing[modelUsed], inputTokens, outputTokens),
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        costUsd: computeCost(config.pricing[modelUsed], {
+          inputTokens,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          outputTokens,
+        }),
       };
 
       if (options.lithifyDir !== undefined) {

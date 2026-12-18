@@ -20,8 +20,16 @@ export {
   computeCost,
   createMockProvider,
   estimateTokens,
+  formatCostUsd,
+  fromAnthropicUsage,
+  fromOpenAIUsage,
   getProvider,
   readCalls,
+} from "./providers/index.ts";
+export type {
+  AnthropicUsage,
+  OpenAIUsage,
+  TokenUsage,
 } from "./providers/index.ts";
 export type {
   CallLogEntry,

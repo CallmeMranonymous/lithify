@@ -82,8 +82,57 @@ describe("loadConfig", () => {
   });
 });
 
-describe("parseEnvFile", () => {
-  it("parses plain, quoted and commented values", () => {
+describe("default pricing", () => {
+  it("matches the verified USD-per-1M-token prices (input / cached read / output / cache write)", () => {
+    expect(DEFAULT_CONFIG.pricing["claude-sonnet-5-5"]).toEqual({
+      inputPerMillion: 2,
+      outputPerMillion: 10,
+      cachedReadPerMillion: 0.1,
+      cacheWritePerMillion: 2.5,
+    });
+    expect(DEFAULT_CONFIG.pricing["claude-opus-5-5"]).toEqual({
+      inputPerMillion: 4,
+      outputPerMillion: 20,
+      cachedReadPerMillion: 0.2,
+      cacheWritePerMillion: 5,
+    });
+    expect(DEFAULT_CONFIG.pricing["glm-5p3"]).toEqual({
+      inputPerMillion: 1.4,
+      outputPerMillion: 4.4,
+      cachedReadPerMillion: 0.26,
+    });
+    expect(DEFAULT_CONFIG.pricing["glm-5p3-flash"]).toEqual({
+      inputPerMillion: 0.15,
+      outputPerMillion: 0.5,
+      cachedReadPerMillion: 0.03,
+    });
+    expect(DEFAULT_CONFIG.pricing["deepseek-v4p1-flash-1214"]).toEqual({
+      inputPerMillion: 0.15,
+      outputPerMillion: 0.6,
+      cachedReadPerMillion: 0.003,
+    });
+    expect(DEFAULT_CONFIG.pricing["kimi-k3"]).toEqual({
+      inputPerMillion: 3,
+      outputPerMillion: 15,
+      cachedReadPerMillion: 0.3,
+    });
+    expect(DEFAULT_CONFIG.pricing["kimi-k3p1-pro"]).toEqual({
+      inputPerMillion: 2,
+      outputPerMillion: 10,
+      cachedReadPerMillion: 0.2,
+    });
+  });
+
+  it("rejects a non-numeric optional price component", () => {
+    expect(() =>
+      mergeConfig(DEFAULT_CONFIG, {
+        pricing: { "glm-5p3": { cachedReadPerMillion: "cheap" } },
+      } as Record<string, unknown>),
+    ).toThrow(ConfigError);
+  });
+});
+
+describe("parseEnvFile", () => {  it("parses plain, quoted and commented values", () => {
     const parsed = parseEnvFile([
       "# comment",
       "FIREWORKS_API_KEY=abc123",

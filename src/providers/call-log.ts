@@ -5,8 +5,11 @@ export interface CallLogEntry {
   timestamp: string;
   role: "teacher" | "student";
   model: string;
+  /** Fresh input tokens, excluding cache reads/writes (see TokenUsage). */
   inputTokens: number;
   outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   costUsd: number | null;
   latencyMs: number;
   /** Target-repo file the call was made for, when known. */

@@ -43,4 +43,15 @@ export type {
 } from "./types.ts";
 export { appendCall, readCalls } from "./call-log.ts";
 export type { CallLogEntry } from "./call-log.ts";
-export { computeCost, estimateTokens } from "./cost.ts";
+export {
+  computeCost,
+  estimateTokens,
+  formatCostUsd,
+  fromAnthropicUsage,
+  fromOpenAIUsage,
+} from "./cost.ts";
+export type {
+  AnthropicUsage,
+  OpenAIUsage,
+  TokenUsage,
+} from "./cost.ts";

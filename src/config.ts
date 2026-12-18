@@ -4,10 +4,14 @@ import path from "node:path";
 export type ProviderName = "nexus" | "direct" | "mock";
 
 export interface ModelPricing {
-  /** USD per million input tokens. */
+  /** USD per million fresh (uncached) input tokens. */
   inputPerMillion: number;
   /** USD per million output tokens. */
   outputPerMillion: number;
+  /** USD per million tokens served from the prompt cache, if priced. */
+  cachedReadPerMillion?: number;
+  /** USD per million tokens written to the prompt cache (e.g. 5-minute write), if priced. */
+  cacheWritePerMillion?: number;
 }
 
 export interface ModelIds {
@@ -62,12 +66,35 @@ export const DEFAULT_CONFIG: LithifyConfig = {
     mockTeacher: "mock-teacher",
     mockStudent: "mock-student",
   },
-  // Prices are editable per run; unknown models report costUsd: null.
+  // Prices are USD per 1M tokens (input / cached read / output; cache write
+  // where the provider charges for it). Unknown models report costUsd: null.
   pricing: {
-    "claude-sonnet-5-5": { inputPerMillion: 3, outputPerMillion: 15 },
-    "claude-opus-5-5": { inputPerMillion: 15, outputPerMillion: 75 },
-    "mock-teacher": { inputPerMillion: 3, outputPerMillion: 15 },
-    "mock-student": { inputPerMillion: 0.2, outputPerMillion: 0.6 },
+    "claude-sonnet-5-5": {
+      inputPerMillion: 2,
+      outputPerMillion: 10,
+      cachedReadPerMillion: 0.1,
+      cacheWritePerMillion: 2.5,
+    },
+    "claude-opus-5-5": {
+      inputPerMillion: 4,
+      outputPerMillion: 20,
+      cachedReadPerMillion: 0.2,
+      cacheWritePerMillion: 5,
+    },
+    "glm-5p3": { inputPerMillion: 1.4, outputPerMillion: 4.4, cachedReadPerMillion: 0.26 },
+    "glm-5p3-flash": { inputPerMillion: 0.15, outputPerMillion: 0.5, cachedReadPerMillion: 0.03 },
+    "deepseek-v4p1-flash": { inputPerMillion: 0.3, outputPerMillion: 1.2, cachedReadPerMillion: 0.006 },
+    "deepseek-v4p1-flash-1017": { inputPerMillion: 0.3, outputPerMillion: 1.2, cachedReadPerMillion: 0.006 },
+    "deepseek-v4p1-flash-1214": { inputPerMillion: 0.15, outputPerMillion: 0.6, cachedReadPerMillion: 0.003 },
+    "kimi-k3": { inputPerMillion: 3, outputPerMillion: 15, cachedReadPerMillion: 0.3 },
+    "kimi-k3p1-pro": { inputPerMillion: 2, outputPerMillion: 10, cachedReadPerMillion: 0.2 },
+    "mock-teacher": {
+      inputPerMillion: 2,
+      outputPerMillion: 10,
+      cachedReadPerMillion: 0.1,
+      cacheWritePerMillion: 2.5,
+    },
+    "mock-student": { inputPerMillion: 0.15, outputPerMillion: 0.5, cachedReadPerMillion: 0.03 },
   },
   concurrency: 4,
   timeoutMs: 120_000,
@@ -202,6 +229,14 @@ function validateConfig(value: unknown): asserts value is LithifyConfig {
       throw new ConfigError(
         `config.pricing["${id}"] must have numeric inputPerMillion and outputPerMillion.`,
       );
+    }
+    for (const optionalKey of ["cachedReadPerMillion", "cacheWritePerMillion"] as const) {
+      const p = price[optionalKey];
+      if (p !== undefined && typeof p !== "number") {
+        throw new ConfigError(
+          `config.pricing["${id}"].${optionalKey} must be a number when present.`,
+        );
+      }
     }
   }
 }

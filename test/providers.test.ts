@@ -3,7 +3,13 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { DEFAULT_CONFIG } from "../src/config.ts";
-import { computeCost, estimateTokens } from "../src/providers/cost.ts";
+import {
+  computeCost,
+  estimateTokens,
+  formatCostUsd,
+  fromAnthropicUsage,
+  fromOpenAIUsage,
+} from "../src/providers/cost.ts";
 import { appendCall, readCalls } from "../src/providers/call-log.ts";
 import { createMockProvider } from "../src/providers/mock.ts";
 import { getProvider } from "../src/providers/index.ts";
@@ -71,7 +77,12 @@ describe("mock provider", () => {
     const provider = createMockProvider(DEFAULT_CONFIG);
     const res = await provider.complete(teacherRequest());
     const price = DEFAULT_CONFIG.pricing[DEFAULT_CONFIG.models.mockTeacher];
-    const expected = computeCost(price, res.inputTokens, res.outputTokens);
+    const expected = computeCost(price, {
+      inputTokens: res.inputTokens,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      outputTokens: res.outputTokens,
+    });
     expect(res.costUsd).toBe(expected);
     expect(res.costUsd).not.toBeNull();
   });
@@ -125,23 +136,100 @@ describe("getProvider", () => {
 });
 
 describe("cost math", () => {
+  const sonnet = DEFAULT_CONFIG.pricing["claude-sonnet-5-5"]!;
+
+  function usage(
+    inputTokens: number,
+    cacheReadTokens: number,
+    cacheWriteTokens: number,
+    outputTokens: number,
+  ) {
+    return { inputTokens, cacheReadTokens, cacheWriteTokens, outputTokens };
+  }
+
   it("computes cost from per-million prices", () => {
-    const cost = computeCost(
-      { inputPerMillion: 3, outputPerMillion: 15 },
-      1_000_000,
-      1_000_000,
-    );
-    expect(cost).toBe(18);
+    const cost = computeCost(sonnet, usage(1_000_000, 0, 0, 1_000_000));
+    expect(cost).toBe(12); // $2 input + $10 output
   });
 
   it("scales with token counts", () => {
-    // 100k input at $3/M = 0.3; 50k output at $15/M = 0.75.
-    const cost = computeCost(
-      { inputPerMillion: 3, outputPerMillion: 15 },
-      100_000,
-      50_000,
-    );
-    expect(cost).toBe(1.05);
+    // 100k input at $2/M = 0.2; 50k output at $10/M = 0.5.
+    const cost = computeCost(sonnet, usage(100_000, 0, 0, 50_000));
+    expect(cost).toBe(0.7);
+  });
+
+  it("prices cache reads and writes in their own buckets", () => {
+    // 100k fresh @2 = 0.2; 900k cached read @0.1 = 0.09;
+    // 50k cache write @2.5 = 0.125; 200k output @10 = 2.
+    const cost = computeCost(sonnet, usage(100_000, 900_000, 50_000, 200_000));
+    expect(cost).toBe(2.415);
+  });
+
+  it("returns null for a model with no configured price", () => {
+    expect(computeCost(undefined, usage(100, 0, 0, 100))).toBeNull();
+  });
+
+  it("returns null when a non-empty bucket has no price component", () => {
+    const glm = DEFAULT_CONFIG.pricing["glm-5p3"]!;
+    expect(glm.cacheWritePerMillion).toBeUndefined();
+    // Cache writes happen but glm-5p3 has no cache-write price: unpriced, not $0.
+    expect(computeCost(glm, usage(100, 0, 10, 100))).toBeNull();
+    // Zero-size buckets never require optional prices.
+    expect(computeCost(glm, usage(100, 0, 0, 100))).not.toBeNull();
+  });
+});
+
+describe("usage normalisation", () => {
+  it("anthropic: input_tokens already excludes cache reads/writes", () => {
+    const u = fromAnthropicUsage({
+      input_tokens: 100,
+      output_tokens: 200,
+      cache_read_input_tokens: 900,
+      cache_creation_input_tokens: 50,
+    });
+    expect(u).toEqual({
+      inputTokens: 100,
+      cacheReadTokens: 900,
+      cacheWriteTokens: 50,
+      outputTokens: 200,
+    });
+    // No double counting: total input-side tokens are 100 + 900 + 50.
+  });
+
+  it("anthropic: missing cache fields default to zero", () => {
+    const u = fromAnthropicUsage({ input_tokens: 40, output_tokens: 10 });
+    expect(u).toEqual({ inputTokens: 40, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 });
+  });
+
+  it("openai: prompt_tokens includes cached tokens, which are subtracted out", () => {
+    const u = fromOpenAIUsage({
+      prompt_tokens: 1000,
+      completion_tokens: 300,
+      prompt_tokens_details: { cached_tokens: 900 },
+    });
+    expect(u).toEqual({
+      inputTokens: 100,
+      cacheReadTokens: 900,
+      cacheWriteTokens: 0,
+      outputTokens: 300,
+    });
+    // No double counting: 100 fresh + 900 cached = the 1000 prompt tokens.
+  });
+
+  it("openai: without prompt_tokens_details", () => {
+    const u = fromOpenAIUsage({ prompt_tokens: 40, completion_tokens: 10 });
+    expect(u).toEqual({ inputTokens: 40, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 10 });
+  });
+});
+
+describe("formatCostUsd", () => {
+  it("renders a null cost as unpriced, never as $0", () => {
+    expect(formatCostUsd(null)).toBe("unpriced");
+    expect(formatCostUsd(null)).not.toMatch(/\$/);
+  });
+
+  it("formats numeric costs", () => {
+    expect(formatCostUsd(0.5)).toBe("$0.5000");
   });
 });
 
