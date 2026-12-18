@@ -164,10 +164,27 @@ export class CreditError extends Error {
   override name = "CreditError";
 }
 
+/** Real usage/accounting of a reply cut off at max_tokens. */
+export interface TruncatedCallInfo {
+  modelUsed: string;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
+  costUsd: number | null;
+  costSource?: "api" | "config" | "unpriced";
+  modelClass?: "open" | "closed";
+  latencyMs?: number;
+}
+
 /** The model stopped because it hit max_tokens (finish_reason "length" /
- *  stop_reason "max_tokens"). The reply is incomplete and is never written. */
+ *  stop_reason "max_tokens"). The reply is incomplete and is never written,
+ *  but its real usage/model/cost is carried so it can be logged. */
 export class TruncatedResponseError extends Error {
   override name = "TruncatedResponseError";
+  constructor(message: string, readonly info?: TruncatedCallInfo) {
+    super(message);
+  }
 }
 
 export interface HttpOptions {

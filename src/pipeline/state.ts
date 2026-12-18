@@ -47,6 +47,18 @@ export interface FileRecord {
   /** Why the latest failed version can't be edited (repair asks for the
    *  whole file instead). */
   unusable?: string;
+  /** True only when the passing version is the student's unmodified first
+   *  reply (absent on older records: derived from attempts/repairRounds). */
+  firstTry?: boolean;
+  /** True when the saved candidate came from the student's first reply. */
+  candidateFirstTry?: boolean;
+  /** Recorded when a saved failed version was rechecked on resume. */
+  rechecked?: {
+    at: string;
+    accepted: boolean;
+    firstTry: boolean;
+    candidate: string;
+  };
   /** Recipe version in force when the file passed (first try or repair). */
   recipeVersion?: number;
   /** Kept until the batch is committed, for project-check reverts. */
@@ -125,6 +137,9 @@ export function upgradePipelineState(state: PipelineState): PipelineState {
     rec.imports ??= [];
     rec.attempts ??= 0;
     rec.repairRounds ??= 0;
+    if (rec.firstTry === undefined && rec.status === "passed") {
+      rec.firstTry = rec.attempts === 1 && rec.rechecked?.firstTry !== false;
+    }
   }
   return state;
 }
@@ -159,7 +174,8 @@ export interface AttemptRecord {
   target: string;
   batch: number;
   attempt: number;
-  role: "student" | "teacher";
+  /** "recheck" = a saved failed version re-evaluated on resume, no model call. */
+  role: "student" | "teacher" | "recheck";
   model: string | null;
   modelClass: "open" | "closed" | null;
   costUsd: number | null;
@@ -167,8 +183,17 @@ export interface AttemptRecord {
   latencyMs: number;
   result: "passed" | "failed" | "error" | "needs-human" | "repaired";
   reasons: string[];
+  /** Token usage of the call (also recorded for cut-off replies). */
+  inputTokens?: number;
+  outputTokens?: number;
+  cacheReadTokens?: number;
+  cacheWriteTokens?: number;
   /** Recipe version in force for this attempt (absent in milestone 5 logs). */
   recipeVersion?: number | null;
+  /** True only for a student's unmodified first reply that passed. */
+  firstTry?: boolean;
+  /** Set on recheck records (no model call). */
+  rechecked?: boolean;
   /** Teacher repairs: round (1-2), mode, and the grouped request it was in. */
   round?: number;
   mode?: "edit" | "whole-file";

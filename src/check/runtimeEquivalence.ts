@@ -87,7 +87,7 @@ export function normalize(fileName: string, source: string): NormalizedModule {
 
   const sf = ts.createSourceFile("normalized.jsx", stripped, ts.ScriptTarget.Latest, true, ts.ScriptKind.JSX);
   const info = { imports: new Set<string>(), exports: new Set<string>(), propTypesRemoved: 0, cjs: false, esm: false };
-  const result = ts.transform(sf, [moduleAndPropTypes(info), unwrapParens, dropEmptyExports]);
+  const result = ts.transform(sf, [moduleAndPropTypes(info), canonicalFormatting, unwrapParens, dropEmptyExports]);
   const printer = ts.createPrinter({ removeComments: true, newLine: ts.NewLineKind.LineFeed });
   const code = printer.printFile(result.transformed[0]!);
   result.dispose();
@@ -390,6 +390,93 @@ function isModuleExports(node: ts.Node): boolean {
 /** "./x.js", "./x.ts", "./x" are the same module for comparison. */
 function normalizeSpecifier(spec: string): string {
   return spec.replace(/\.(m|c)?(j|t)sx?$/, "");
+}
+
+/**
+ * Differences that are only spelling, not behaviour:
+ *
+ * - string literals with the same value (`'a'` vs `"a"`, `"\u0061"` vs `"a"`,
+ *   a substitution-free template literal vs a quoted string);
+ * - numeric / bigint literals with the same value (`1e3` vs `1000`,
+ *   `0x10` vs `16`, `1_000` vs `1000`);
+ * - arrow functions with one bare parameter (`x => y` vs `(x) => y`);
+ * - trailing commas in lists.
+ *
+ * Regex literals are deliberately left untouched: a dropped flag or an
+ * altered character is a real runtime change and must still fail.
+ */
+const canonicalFormatting: ts.TransformerFactory<ts.SourceFile> = (context) => {
+  const f = context.factory;
+
+  const clearTrailingCommas = (node: ts.Node): void => {
+    for (const key of Object.keys(node)) {
+      if (key === "parent") continue;
+      const value = (node as unknown as Record<string, unknown>)[key];
+      if (Array.isArray(value)) {
+        if ("hasTrailingComma" in value) {
+          (value as unknown as { hasTrailingComma: boolean }).hasTrailingComma = false;
+        }
+        for (const item of value) {
+          if (isAstNode(item)) clearTrailingCommas(item);
+        }
+      } else if (isAstNode(value)) {
+        clearTrailingCommas(value);
+      }
+    }
+  };
+
+  const visit = (node: ts.Node): ts.Node => {
+    if (ts.isStringLiteral(node)) {
+      return f.createStringLiteral(node.text);
+    }
+    if (ts.isNoSubstitutionTemplateLiteral(node)) {
+      const tagged = node.parent !== undefined && ts.isTaggedTemplateExpression(node.parent);
+      return tagged ? node : f.createStringLiteral(node.text);
+    }
+    if (ts.isNumericLiteral(node)) {
+      const raw = node.text.replace(/_/g, "");
+      const value = Number(raw);
+      if (Number.isFinite(value) || value === Infinity) {
+        return f.createNumericLiteral(value === Infinity ? "1e400" : String(value));
+      }
+      return node;
+    }
+    if (ts.isBigIntLiteral(node)) {
+      try {
+        const raw = node.text.replace(/_/g, "").replace(/n$/, "");
+        return f.createBigIntLiteral(`${BigInt(raw).toString()}n`);
+      } catch {
+        return node;
+      }
+    }
+    if (ts.isArrowFunction(node) && node.parameters.length === 1) {
+      const p = node.parameters[0]!;
+      if (
+        ts.isIdentifier(p.name) &&
+        p.type === undefined &&
+        p.initializer === undefined &&
+        p.questionToken === undefined &&
+        p.dotDotDotToken === undefined &&
+        (p.modifiers === undefined || p.modifiers.length === 0)
+      ) {
+        // A fresh parameter node has no source position, so the printer
+        // always emits the parentheses.
+        const param = f.createParameterDeclaration(undefined, undefined, p.name.text, undefined, undefined, undefined);
+        const body = ts.visitNode(node.body, visit) as ts.ConciseBody;
+        return f.updateArrowFunction(node, node.modifiers, node.typeParameters, [param], node.type, node.equalsGreaterThanToken, body);
+      }
+    }
+    return ts.visitEachChild(node, visit, context);
+  };
+
+  return (sf) => {
+    clearTrailingCommas(sf);
+    return ts.visitNode(sf, visit) as ts.SourceFile;
+  };
+};
+
+function isAstNode(value: unknown): value is ts.Node {
+  return typeof value === "object" && value !== null && typeof (value as { kind?: unknown }).kind === "number";
 }
 
 /** Remove parentheses everywhere; the factory's update functions put back

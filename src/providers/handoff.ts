@@ -91,9 +91,17 @@ export function clearRunState(repoRoot: string): string | undefined {
  *  everything the CLI needs to print the next steps. */
 export class TeacherHandoffInterrupt extends Error {
   override name = "TeacherHandoffInterrupt";
-  constructor(readonly pending: PendingRequest, readonly repoRoot: string) {
+  constructor(
+    readonly pending: PendingRequest,
+    readonly repoRoot: string,
+    /** The pending request this one replaced because it no longer matched. */
+    readonly replaced?: PendingRequest,
+  ) {
     super(
-      `Teacher handoff required (${pending.kind}): write ${pending.responseFile}, then run \`lithify resume <repo>\`.`,
+      `Teacher handoff required (${pending.kind}): write ${pending.responseFile}, then run \`lithify resume <repo>\`.` +
+        (replaced !== undefined
+          ? ` Previous pending request ${replaced.requestId} no longer matches the current state and was replaced.`
+          : ""),
     );
   }
 }
@@ -305,7 +313,25 @@ export function createHandoffTeacherChannel(
         };
       }
 
-      // No response yet: write the request, record it, and interrupt.
+      // No response yet. If the same request is already pending, keep its
+      // request/response files instead of writing a duplicate request.
+      const existingPending = readPendingFile(absRoot);
+      if (
+        existingPending !== undefined &&
+        existingPending.requestId === requestId &&
+        existingPending.inputHash === hash &&
+        fs.existsSync(path.join(absRoot, ...existingPending.requestFile.split("/")))
+      ) {
+        throw new TeacherHandoffInterrupt(existingPending, absRoot);
+      }
+
+      // Write the request, record it, and interrupt. A pending request that no
+      // longer matches (state changed, or the prompt changed) is replaced.
+      const replaced =
+        existingPending !== undefined &&
+        (existingPending.requestId !== requestId || existingPending.inputHash !== hash)
+          ? existingPending
+          : undefined;
       const sequence = nextSequence();
       const responseFile = path
         .join(TEACHER_DIR, `response-${String(sequence).padStart(3, "0")}.md`)
@@ -331,7 +357,7 @@ export function createHandoffTeacherChannel(
         this.writeState(state);
       }
 
-      throw new TeacherHandoffInterrupt(pending, absRoot);
+      throw new TeacherHandoffInterrupt(pending, absRoot, replaced);
     },
   };
 }
@@ -395,10 +421,27 @@ export function readPendingRequest(repoRoot: string): PendingRequest | undefined
   return undefined;
 }
 
+function readPendingFile(absRoot: string): PendingRequest | undefined {
+  const file = path.join(absRoot, PENDING_FILE);
+  if (!fs.existsSync(file)) return undefined;
+  try {
+    return JSON.parse(fs.readFileSync(file, "utf8")) as PendingRequest;
+  } catch {
+    return undefined;
+  }
+}
+
 function writePendingFile(absRoot: string, pending: PendingRequest): void {
   const file = path.join(absRoot, PENDING_FILE);
   fs.mkdirSync(path.dirname(file), { recursive: true });
   fs.writeFileSync(file, JSON.stringify(pending, null, 2) + "\n", "utf8");
+}
+
+/** Remove the pipeline-wide pending request (when no teacher request is
+ *  waiting any more, e.g. every failed candidate was accepted on recheck). */
+export function clearPendingRequest(repoRoot: string): void {
+  const file = path.join(path.resolve(repoRoot), PENDING_FILE);
+  if (fs.existsSync(file)) fs.rmSync(file);
 }
 
 function clearPendingFile(absRoot: string, requestId: string): void {

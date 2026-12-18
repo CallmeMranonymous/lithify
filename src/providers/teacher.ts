@@ -1,6 +1,6 @@
 import type { SearchReplaceEdit } from "../apply/edits.ts";
 import { estimateTokens } from "./cost.ts";
-import type { ModelProvider } from "./types.ts";
+import type { ModelProvider, ModelRole } from "./types.ts";
 import { parseRuleProposals, parseTeacherBlocks, stripCodeFence } from "./teacherResponse.ts";
 import type { TeacherFileBlock } from "./teacherResponse.ts";
 
@@ -47,18 +47,22 @@ export interface TeacherChannel {
 
 /** Room for reasoning tokens, on top of the expected visible output. */
 export const REASONING_ALLOWANCE_TOKENS = 8_192;
+/** Open student models can spend far more on hidden reasoning; give them more
+ *  headroom so long files are not cut off before the visible answer. */
+export const STUDENT_REASONING_ALLOWANCE_TOKENS = 16_384;
 export const MIN_MAX_TOKENS = 4_096;
 export const MAX_MAX_TOKENS = 64_000;
 
 /**
  * maxTokens scaled to the request: the visible output is expected to be up to
  * ~1.5x the input (migrated files are the input plus types), plus a reasoning
- * allowance, clamped to sane bounds. A reply cut off at this limit is never
- * written (see TruncatedResponseError).
+ * allowance (larger for students), clamped to sane bounds. A reply cut off at
+ * this limit is never written (see TruncatedResponseError).
  */
-export function scaledMaxTokens(promptText: string): number {
+export function scaledMaxTokens(promptText: string, role: ModelRole = "teacher"): number {
   const input = estimateTokens(promptText);
-  const wanted = Math.ceil(input * 1.5) + REASONING_ALLOWANCE_TOKENS;
+  const allowance = role === "student" ? STUDENT_REASONING_ALLOWANCE_TOKENS : REASONING_ALLOWANCE_TOKENS;
+  const wanted = Math.ceil(input * 1.5) + allowance;
   return Math.min(MAX_MAX_TOKENS, Math.max(MIN_MAX_TOKENS, wanted));
 }
 

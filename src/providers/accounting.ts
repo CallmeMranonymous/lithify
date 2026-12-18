@@ -60,6 +60,17 @@ export async function runAccountedCall(params: {
     throw new TruncatedResponseError(
       `Model output was cut off (${result.stopReason ?? "max tokens"}) at maxTokens=${req.maxTokens}; ` +
         "the incomplete reply was not written.",
+      {
+        modelUsed: result.modelUsed,
+        inputTokens: result.usage.inputTokens,
+        outputTokens: result.usage.outputTokens,
+        cacheReadTokens: result.usage.cacheReadTokens,
+        cacheWriteTokens: result.usage.cacheWriteTokens,
+        costUsd: result.costUsd,
+        costSource: result.costSource,
+        modelClass,
+        latencyMs,
+      },
     );
   }
 

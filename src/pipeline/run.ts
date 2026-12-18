@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { LITHIFY_DIAG, diag, evaluateMigration, importerBaseline } from "../apply/evaluate.ts";
 import { DriftError, FileGuard, contentHash } from "../apply/guard.ts";
-import { importContext } from "../apply/signatures.ts";
+import { migratedImports } from "../apply/migratedImports.ts";
 import { CheckService } from "../check/checker.ts";
 import type { DiagnosticInfo } from "../check/checker.ts";
 import { detectDevDependencies, installDevDependencies } from "../check/deps.ts";
@@ -14,7 +14,8 @@ import type { CommandRunner, TestRunResult } from "../check/testRunner.ts";
 import { setupTsconfig } from "../check/tsconfig.ts";
 import type { LithifyConfig } from "../config.ts";
 import { CostLimitError, HttpError, TruncatedResponseError, UsageLimitError } from "../providers/http.ts";
-import { scaledMaxTokens } from "../providers/teacher.ts";
+import type { TruncatedCallInfo } from "../providers/http.ts";
+import { MAX_MAX_TOKENS, scaledMaxTokens } from "../providers/teacher.ts";
 import type { TeacherChannel } from "../providers/teacher.ts";
 import { parseTeacherBlocks, stripCodeFence } from "../providers/teacherResponse.ts";
 import type { CompleteResponse, ModelProvider } from "../providers/types.ts";
@@ -22,8 +23,6 @@ import { studentSystemPrompt, studentUserPrompt } from "../prompts/student.ts";
 import { currentRecipe } from "../recipe/learn.ts";
 import { recordRuntimeChecks, runRecipeStep } from "../recipe/recipe.ts";
 import { repairFailedFiles, unusableReason } from "../repair/batchRepair.ts";
-import { createResolver } from "../scan/resolver.ts";
-import { analyzeSource } from "../scan/patterns.ts";
 import { scanRepo } from "../scan/scan.ts";
 import { branchName, commitAll, createBranch, currentBranch, dirtyPaths, headCommit, isGitRepo } from "./git.ts";
 import { MIGRATED, appendAttempt, readPipelineState, saveCandidate, writePipelineState } from "./state.ts";
@@ -56,6 +55,8 @@ export interface PipelineResult {
   state: PipelineState;
   /** Student first-try passes. */
   passed: FileRecord[];
+  /** Student passes that needed a retry (cut-off retry): never first-try. */
+  passedOnRetry: FileRecord[];
   /** Teacher repairs that passed. */
   repaired: FileRecord[];
   /** Given up: original JS in place, reasons recorded. */
@@ -88,12 +89,14 @@ export async function runPipeline(repoRoot: string, options: PipelineOptions): P
 
   // ---- Start (clean repo, new branch), resume, or continue ----
   let state = readPipelineState(absRoot);
+  let recheckCandidates = false;
   if (state === undefined) {
     if (options.repairOnly === true) throw new PipelineError("Nothing to repair: there is no Lithify run in this repo yet.");
     state = startFresh(absRoot, options, now);
     progress(`Created branch ${state.branch} (from ${state.baseBranch} @ ${state.baseCommit.slice(0, 8)}).`);
   } else {
     checkResumable(absRoot, state);
+    recheckCandidates = options.repairOnly === true || !state.done;
     if (state.done && options.repairOnly !== true) {
       if (options.continueRun !== true) {
         throw new PipelineError(
@@ -128,9 +131,9 @@ export async function runPipeline(repoRoot: string, options: PipelineOptions): P
   const checker = new CheckService(absRoot);
   try {
     if (options.repairOnly === true) {
-      await repairOnly(absRoot, finalState, options, checker, save, progress);
+      await repairOnly(absRoot, finalState, options, checker, save, progress, recheckCandidates);
     } else {
-      await fullRun(absRoot, finalState, options, checker, save, progress, runTests);
+      await fullRun(absRoot, finalState, options, checker, save, progress, runTests, recheckCandidates);
     }
   } catch (err) {
     if (err instanceof PipelineStopped) {
@@ -199,6 +202,7 @@ async function fullRun(
   save: () => void,
   progress: (m: string) => void,
   runTests: boolean,
+  recheckCandidates: boolean,
 ): Promise<void> {
   const { config } = options;
 
@@ -265,8 +269,17 @@ async function fullRun(
     projectCheckWithReverts(absRoot, state, batch.files, checker, save, "failed");
     const failedHere = batch.files.filter((f) => state.files[f]!.status === "failed");
     if (failedHere.length > 0) {
-      const repair = await repairFailedFiles({ absRoot, state, teacher: options.teacher, checker, config, save, progress }, failedHere);
-      progress(`Repairs: ${repair.repaired.length} repaired, ${repair.needsHuman.length} needs-human.`);
+      const repair = await repairFailedFiles(
+        { absRoot, state, teacher: options.teacher, checker, config, save, progress, recheckCandidates },
+        failedHere,
+      );
+      progress(
+        `Repairs: ${repair.repaired.length} repaired, ${repair.needsHuman.length} needs-human` +
+          (repair.rechecked.length > 0
+            ? `, ${repair.rechecked.length} rechecked and accepted (${repair.recheckedFirstTry.length} first-try)`
+            : "") +
+          ".",
+      );
     }
     batch.projectCheck = projectCheckWithReverts(absRoot, state, batch.files, checker, save, "needs-human");
 
@@ -274,12 +287,16 @@ async function fullRun(
       batch.test = batchTest(absRoot, config, state.testBaseline ?? undefined, options.testRunner);
       progress(`Tests after batch ${batch.index + 1}: ${batch.test.verdict} (${summarizeTest(batch.test)})`);
     }
-    const counts = countStatuses(batch.files.map((f) => state.files[f]!));
+    const records = batch.files.map((f) => state.files[f]!);
+    const counts = countStatuses(records);
+    const firstTry = records.filter(isFirstTry).length;
+    const onRetry = records.filter((r) => r.status === "passed" && !isFirstTry(r)).length;
     batch.committed =
       commitAll(
         absRoot,
         `lithify: batch ${batch.index + 1}/${state.plan.batches.length} (depth ${batch.depth}): ` +
-          `${counts.passed} first-try, ${counts.repaired} repaired, ${counts["needs-human"]} needs-human`,
+          `${firstTry} first-try${onRetry > 0 ? `, ${onRetry} passed on retry` : ""}, ` +
+          `${counts.repaired} repaired, ${counts["needs-human"]} needs-human`,
       ) ?? "none";
     for (const from of batch.files) {
       delete state.files[from]!.originalB64;
@@ -311,6 +328,7 @@ async function repairOnly(
   checker: CheckService,
   save: () => void,
   progress: (m: string) => void,
+  recheckCandidates: boolean,
 ): Promise<void> {
   if (!state.recipeDone) throw new PipelineError("Nothing to repair yet: the recipe step has not finished. Use `lithify resume <repo>`.");
   const failed = Object.values(state.files).filter((r) => r.status === "failed").map((r) => r.from);
@@ -321,7 +339,10 @@ async function repairOnly(
     save();
     return;
   }
-  const summary = await repairFailedFiles({ absRoot, state, teacher: options.teacher, checker, config: options.config, save, progress }, failed);
+  const summary = await repairFailedFiles(
+    { absRoot, state, teacher: options.teacher, checker, config: options.config, save, progress, recheckCandidates },
+    failed,
+  );
   projectCheckWithReverts(absRoot, state, failed, checker, save, "needs-human");
   const repaired = failed.filter((f) => state.files[f]!.status === "repaired").length;
   const needsHuman = failed.filter((f) => state.files[f]!.status === "needs-human").length;
@@ -389,7 +410,9 @@ function extendPlan(absRoot: string, state: PipelineState, config: LithifyConfig
   return added;
 }
 
-/** One student attempt for one file: prompt, call, the shared checks. */
+/** One student attempt for one file: prompt, call, the shared checks. A reply
+ *  cut off at max tokens is retried once with double the limit (recorded as a
+ *  second attempt, never first-try). */
 async function migrateFile(
   absRoot: string,
   state: PipelineState,
@@ -400,8 +423,13 @@ async function migrateFile(
   save: () => void,
 ): Promise<void> {
   const abs = path.join(absRoot, ...rec.from.split("/"));
-  const attempt = rec.attempts + 1;
-  const log = (result: "passed" | "failed" | "error" | "needs-human", response: CompleteResponse | undefined, latencyMs: number) =>
+  const log = (
+    attempt: number,
+    result: "passed" | "failed" | "error" | "needs-human",
+    response: CompleteResponse | undefined,
+    latencyMs: number,
+    info?: TruncatedCallInfo,
+  ) =>
     appendAttempt(absRoot, {
       timestamp: new Date().toISOString(),
       file: rec.from,
@@ -409,21 +437,38 @@ async function migrateFile(
       batch: rec.batch,
       attempt,
       role: "student",
-      model: response?.modelUsed ?? null,
-      modelClass: response?.modelClass ?? null,
-      costUsd: response?.costUsd ?? null,
-      costSource: response?.costSource ?? null,
+      model: response?.modelUsed ?? info?.modelUsed ?? null,
+      modelClass: response?.modelClass ?? info?.modelClass ?? null,
+      costUsd: response !== undefined ? response.costUsd : info?.costUsd ?? null,
+      costSource: response?.costSource ?? info?.costSource ?? null,
       latencyMs,
       result,
       reasons: rec.reasons,
       recipeVersion: recipe.version,
+      ...(response !== undefined
+        ? {
+            inputTokens: response.inputTokens,
+            outputTokens: response.outputTokens,
+            cacheReadTokens: response.cacheReadTokens ?? 0,
+            cacheWriteTokens: response.cacheWriteTokens ?? 0,
+          }
+        : info !== undefined
+          ? {
+              inputTokens: info.inputTokens,
+              outputTokens: info.outputTokens,
+              cacheReadTokens: info.cacheReadTokens ?? 0,
+              cacheWriteTokens: info.cacheWriteTokens ?? 0,
+            }
+          : {}),
+      ...(result === "passed" ? { firstTry: attempt === 1 } : {}),
     });
 
+  let attemptNumber = rec.attempts + 1;
   if (!fs.existsSync(abs)) {
     rec.status = "needs-human";
     rec.reasons = [`${rec.from} no longer exists`];
-    rec.attempts = attempt;
-    log("needs-human", undefined, 0);
+    rec.attempts = attemptNumber;
+    log(attemptNumber, "needs-human", undefined, 0);
     save();
     return;
   }
@@ -433,8 +478,8 @@ async function migrateFile(
   if (!rename.ok) {
     rec.status = "needs-human";
     rec.reasons = [rename.message];
-    rec.attempts = attempt;
-    log("needs-human", undefined, 0);
+    rec.attempts = attemptNumber;
+    log(attemptNumber, "needs-human", undefined, 0);
     save();
     return;
   }
@@ -448,43 +493,57 @@ async function migrateFile(
     imports: migratedImports(absRoot, rec.from, source),
   });
 
-  const started = Date.now();
-  let response: CompleteResponse;
-  try {
-    response = await student.complete({
-      role: "student",
-      system,
-      messages: [{ role: "user", content: user }],
-      maxTokens: scaledMaxTokens(system + user),
-      files: [rename.to],
-    });
-  } catch (err) {
-    const latencyMs = Date.now() - started;
-    if (err instanceof UsageLimitError) throw new PipelineStopped(err.message, "usage-limit");
-    if (err instanceof CostLimitError) throw new PipelineStopped(err.message, "cost-limit");
-    if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
-      throw new PipelineStopped(`Authentication failed (${err.status}).`, "auth");
+  let maxTokens = scaledMaxTokens(system + user, "student");
+  let retried = false;
+  let response: CompleteResponse | undefined;
+  let latencyMs = 0;
+  for (;;) {
+    const started = Date.now();
+    try {
+      response = await student.complete({
+        role: "student",
+        system,
+        messages: [{ role: "user", content: user }],
+        maxTokens,
+        files: [rename.to],
+      });
+      latencyMs = Date.now() - started;
+      break;
+    } catch (err) {
+      latencyMs = Date.now() - started;
+      if (err instanceof UsageLimitError) throw new PipelineStopped(err.message, "usage-limit");
+      if (err instanceof CostLimitError) throw new PipelineStopped(err.message, "cost-limit");
+      if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
+        throw new PipelineStopped(`Authentication failed (${err.status}).`, "auth");
+      }
+      // No usable output: the repair asks the teacher for the whole file.
+      const message = err instanceof Error ? err.message : String(err);
+      const truncated = err instanceof TruncatedResponseError;
+      const info = truncated ? err.info : undefined;
+      rec.status = "failed";
+      rec.target = rename.to;
+      rec.attempts = attemptNumber;
+      rec.reasons = [truncated ? `truncated: ${message}` : `model error: ${message}`];
+      rec.fail = {
+        diagnostics: [diag(rename.to, truncated ? LITHIFY_DIAG.truncated : LITHIFY_DIAG.modelError, rec.reasons[0]!)],
+        escapeHatches: [],
+        missingExports: [],
+        missingDeclarations: [],
+      };
+      rec.unusable = truncated ? "the student's reply was cut off" : "the student call failed";
+      delete rec.candidateFile;
+      log(attemptNumber, "error", undefined, latencyMs, info);
+      if (truncated && !retried) {
+        retried = true;
+        attemptNumber += 1;
+        maxTokens = Math.min(MAX_MAX_TOKENS, maxTokens * 2);
+        save();
+        continue;
+      }
+      save();
+      return;
     }
-    // No usable output: the repair asks the teacher for the whole file.
-    const message = err instanceof Error ? err.message : String(err);
-    const truncated = err instanceof TruncatedResponseError;
-    rec.status = "failed";
-    rec.target = rename.to;
-    rec.attempts = attempt;
-    rec.reasons = [truncated ? `truncated: ${message}` : `model error: ${message}`];
-    rec.fail = {
-      diagnostics: [diag(rename.to, truncated ? LITHIFY_DIAG.truncated : LITHIFY_DIAG.modelError, rec.reasons[0]!)],
-      escapeHatches: [],
-      missingExports: [],
-      missingDeclarations: [],
-    };
-    rec.unusable = truncated ? "the student's reply was cut off" : "the student call failed";
-    delete rec.candidateFile;
-    log("error", undefined, latencyMs);
-    save();
-    return;
   }
-  const latencyMs = Date.now() - started;
 
   const blocks = parseTeacherBlocks(response.text);
   const content = blocks.files.find((f) => f.path === rename.to)?.content ?? `${stripCodeFence(response.text)}\n`;
@@ -496,12 +555,13 @@ async function migrateFile(
   guard.write(rec.from, rename.to, content);
   const evaluation = evaluateMigration({ checker, absRoot, from: rec.from, target: rename.to, originalText: source, baseline });
   rec.target = rename.to;
-  rec.attempts = attempt;
+  rec.attempts = attemptNumber;
   if (evaluation.fail !== undefined) {
     guard.rollback([rec.from]); // stays as the original JS, byte for byte
     rec.status = "failed";
     rec.fail = evaluation.fail;
     rec.candidateFile = saveCandidate(absRoot, rename.to, content);
+    rec.candidateFirstTry = attemptNumber === 1;
     const unusable = unusableReason(evaluation.fail, content);
     if (unusable !== undefined) rec.unusable = unusable;
     else delete rec.unusable;
@@ -509,51 +569,21 @@ async function migrateFile(
       ...evaluation.fail.diagnostics.slice(0, 8).map((d) => `${d.file}${d.line > 0 ? `:${d.line}` : ""} TS${d.code}: ${d.message}`),
       ...evaluation.fail.escapeHatches.map((h) => `escape hatch ${h.kind} at line ${h.line}: ${h.text}`),
     ];
-    log("failed", response, latencyMs);
+    log(attemptNumber, "failed", response, latencyMs);
   } else {
     rec.status = "passed";
+    rec.firstTry = attemptNumber === 1;
     rec.reasons = [];
     rec.recipeVersion = recipe.version;
     rec.originalB64 = bytes;
     rec.writtenHash = contentHash(content);
+    delete rec.candidateFile;
+    delete rec.candidateFirstTry;
+    delete rec.rechecked;
     if (evaluation.runtime !== undefined) recordRuntimeChecks(path.join(absRoot, ".lithify"), [evaluation.runtime]);
-    log("passed", response, latencyMs);
+    log(attemptNumber, "passed", response, latencyMs);
   }
   save();
-}
-
-/** Already-migrated local imports of a file (resolved against the files on
- *  disk now, so covering-set and earlier-batch targets are found). */
-function migratedImports(absRoot: string, from: string, source: string): Array<{ path: string; context: string }> {
-  const { specifiers } = analyzeSource(from, source);
-  const known = new Set(listSourceFiles(absRoot));
-  const resolver = createResolver(absRoot, known);
-  const out: Array<{ path: string; context: string }> = [];
-  for (const spec of specifiers) {
-    const resolved = resolver.resolve(from, spec);
-    if (resolved.kind !== "local" || !/\.(m|c)?tsx?$/.test(resolved.path)) continue;
-    if (out.some((o) => o.path === resolved.path)) continue;
-    out.push({ path: resolved.path, context: importContext(resolved.path, fs.readFileSync(path.join(absRoot, ...resolved.path.split("/")), "utf8")) });
-  }
-  return out;
-}
-
-function listSourceFiles(absRoot: string): string[] {
-  const out: string[] = [];
-  const skip = new Set(["node_modules", ".git", ".lithify", "dist", "build", "coverage"]);
-  const walk = (dir: string, rel: string): void => {
-    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (entry.isSymbolicLink()) continue;
-      const childRel = rel === "" ? entry.name : `${rel}/${entry.name}`;
-      if (entry.isDirectory()) {
-        if (!skip.has(entry.name)) walk(path.join(dir, entry.name), childRel);
-      } else if (/\.(m|c)?[jt]sx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
-        out.push(childRel);
-      }
-    }
-  };
-  walk(absRoot, "");
-  return out;
 }
 
 /**
@@ -595,7 +625,10 @@ function projectCheckWithReverts(
       guard.rollback([rec.from]);
       const own: DiagnosticInfo[] = result.diagnostics.filter((d) => d.file === rec.target);
       const reason = own[0] !== undefined ? `project check: ${own[0].file}:${own[0].line} TS${own[0].code}: ${own[0].message}` : "project check failed";
+      const wasFirstTry = rec.status === "passed" && (rec.firstTry ?? rec.attempts === 1);
       rec.status = revertTo;
+      rec.candidateFirstTry = wasFirstTry;
+      delete rec.firstTry;
       rec.reasons = [reason];
       rec.fail = {
         diagnostics: own.length > 0 ? own : [diag(rec.target, LITHIFY_DIAG.projectCheck, reason)],
@@ -625,11 +658,16 @@ function countStatuses(records: readonly FileRecord[]): Record<FileRecord["statu
   return counts;
 }
 
+function isFirstTry(rec: FileRecord): boolean {
+  return rec.status === "passed" && (rec.firstTry ?? rec.attempts === 1);
+}
+
 function resultOf(state: PipelineState): PipelineResult {
   const records = Object.values(state.files);
   return {
     state,
-    passed: records.filter((r) => r.status === "passed"),
+    passed: records.filter(isFirstTry),
+    passedOnRetry: records.filter((r) => r.status === "passed" && !isFirstTry(r)),
     repaired: records.filter((r) => r.status === "repaired"),
     needsHuman: records.filter((r) => r.status === "needs-human"),
     failed: records.filter((r) => r.status === "failed"),

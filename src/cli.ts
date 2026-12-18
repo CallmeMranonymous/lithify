@@ -18,7 +18,6 @@ import {
   HANDOFF_EXIT_CODE,
   TeacherHandoffInterrupt,
   createHandoffTeacherChannel,
-  readPendingRequest,
 } from "./providers/handoff.ts";
 import type { PendingRequest, RunState } from "./providers/handoff.ts";
 import { parseTeacherResponse } from "./providers/teacherResponse.ts";
@@ -279,7 +278,9 @@ function formatPipelineResult(result: PipelineResult): string {
     `Run complete on branch ${state.branch} (base ${state.baseBranch} @ ${state.baseCommit.slice(0, 8)}).`,
     `  teacher (covering set): ${Object.keys(state.coveringTargets).length} migrated` +
       (Object.keys(state.coveringNeedsHuman).length > 0 ? `, ${Object.keys(state.coveringNeedsHuman).length} needs-human` : ""),
-    `  student: ${result.passed.length} first-try, ${result.repaired.length} repaired, ${result.needsHuman.length} needs-human` +
+    `  student: ${result.passed.length} first-try` +
+      (result.passedOnRetry.length > 0 ? `, ${result.passedOnRetry.length} passed on retry` : "") +
+      `, ${result.repaired.length} repaired, ${result.needsHuman.length} needs-human` +
       (result.failed.length > 0 ? `, ${result.failed.length} awaiting repair` : "") +
       ((state.plan?.excludedByLimit ?? 0) > 0 ? `; ${state.plan!.excludedByLimit} not attempted (--limit)` : ""),
   ];
@@ -316,11 +317,9 @@ async function runResume(repoRoot: string): Promise<number> {
   // with its saved options.
   const repairOnly = pipeline?.activeCommand === "repair-only";
   if (pipeline !== undefined && (!pipeline.done || repairOnly)) {
-    const pending = readPendingRequest(repoRoot);
-    if (pending !== undefined) {
-      const invalid = validatePendingResponse(repoRoot, pending);
-      if (invalid !== undefined) return invalid;
-    }
+    // No response validation before resuming the pipeline: saved failed
+    // versions are rechecked first, and a pending request that no longer
+    // matches is replaced by the handoff channel (which re-prints the steps).
     const config = configFor(repoRoot, undefined, {
       provider: pipeline.options.provider as ProviderName,
       teacherMode: pipeline.options.teacherMode as TeacherMode,
@@ -441,6 +440,12 @@ function printHandoffInstructions(err: TeacherHandoffInterrupt): void {
   const requestAbs = path.join(err.repoRoot, ...err.pending.requestFile.split("/"));
   process.stdout.write(
     [
+      ...(err.replaced !== undefined
+        ? [
+            `Replaced pending teacher request ${err.replaced.requestId} (${err.replaced.requestFile}): ` +
+              "it no longer matches the current state. Do not use its response; use the new request below.",
+          ]
+        : []),
       `Teacher handoff required (request ${err.pending.requestId}, kind: ${err.pending.kind}).`,
       "",
       "Do the teacher work in YOUR Claude Code session — Lithify never reads,",
