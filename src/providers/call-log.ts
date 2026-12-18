@@ -1,0 +1,37 @@
+import fs from "node:fs";
+import path from "node:path";
+
+export interface CallLogEntry {
+  timestamp: string;
+  role: "teacher" | "student";
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
+  costUsd: number | null;
+  latencyMs: number;
+  /** Target-repo file the call was made for, when known. */
+  file?: string;
+}
+
+export const CALL_LOG_FILE = "calls.jsonl";
+
+/**
+ * Append one call record to `.lithify/calls.jsonl`, creating the directory if
+ * needed. The log is the source of truth for cost reporting and UI replay.
+ */
+export function appendCall(lithifyDir: string, entry: CallLogEntry): void {
+  fs.mkdirSync(lithifyDir, { recursive: true });
+  const line = JSON.stringify(entry) + "\n";
+  fs.appendFileSync(path.join(lithifyDir, CALL_LOG_FILE), line, "utf8");
+}
+
+export function readCalls(lithifyDir: string): CallLogEntry[] {
+  const file = path.join(lithifyDir, CALL_LOG_FILE);
+  if (!fs.existsSync(file)) return [];
+  const entries: CallLogEntry[] = [];
+  for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
+    if (line.trim() === "") continue;
+    entries.push(JSON.parse(line) as CallLogEntry);
+  }
+  return entries;
+}

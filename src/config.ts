@@ -1,0 +1,274 @@
+import fs from "node:fs";
+import path from "node:path";
+
+export type ProviderName = "nexus" | "direct" | "mock";
+
+export interface ModelPricing {
+  /** USD per million input tokens. */
+  inputPerMillion: number;
+  /** USD per million output tokens. */
+  outputPerMillion: number;
+}
+
+export interface ModelIds {
+  /** Student model on Nexus: `auto` routes to open models. */
+  nexusStudent: string;
+  /** Claude model ID attempted on the Fireworks endpoint for teacher calls. */
+  nexusTeacher: string;
+  /** Claude model ID used by the direct Anthropic fallback. */
+  directTeacher: string;
+  /** Pinned open model on the Fireworks Platform (optional provider). */
+  directStudent: string;
+  mockTeacher: string;
+  mockStudent: string;
+}
+
+export interface LithifyConfig {
+  provider: ProviderName;
+  models: ModelIds;
+  /** USD prices per million tokens, keyed by the model ID reported in responses. */
+  pricing: Record<string, ModelPricing>;
+  /** Max parallel student calls within a batch. */
+  concurrency: number;
+  /** Per-request timeout in milliseconds. */
+  timeoutMs: number;
+  /** Retry policy for 429/5xx responses. */
+  retry: {
+    maxRetries: number;
+    backoffMs: number;
+  };
+  /** Repair attempts per failing file before it is marked needs-human. */
+  maxRepairAttempts: number;
+  /** Token budget for the recipe. */
+  recipeTokenBudget: number;
+  /** Number of files sampled for the all-teacher baseline estimate. */
+  baselineSampleSize: number;
+  /** Port for the local UI (`lithify run --ui`). */
+  uiPort: number;
+  nexusBaseUrl: string;
+  fireworksPlatformBaseUrl: string;
+  anthropicBaseUrl: string;
+}
+
+export const CONFIG_FILE_NAME = "lithify.config.json";
+
+export const DEFAULT_CONFIG: LithifyConfig = {
+  provider: "nexus",
+  models: {
+    nexusStudent: "auto",
+    nexusTeacher: "claude-sonnet-5-5",
+    directTeacher: "claude-sonnet-5-5",
+    directStudent: "glm-latest",
+    mockTeacher: "mock-teacher",
+    mockStudent: "mock-student",
+  },
+  // Prices are editable per run; unknown models report costUsd: null.
+  pricing: {
+    "claude-sonnet-5-5": { inputPerMillion: 3, outputPerMillion: 15 },
+    "claude-opus-5-5": { inputPerMillion: 15, outputPerMillion: 75 },
+    "mock-teacher": { inputPerMillion: 3, outputPerMillion: 15 },
+    "mock-student": { inputPerMillion: 0.2, outputPerMillion: 0.6 },
+  },
+  concurrency: 4,
+  timeoutMs: 120_000,
+  retry: { maxRetries: 3, backoffMs: 1_000 },
+  maxRepairAttempts: 2,
+  recipeTokenBudget: 3_000,
+  baselineSampleSize: 10,
+  uiPort: 4319,
+  nexusBaseUrl: "https://api.fireworks.ai/inference/v1",
+  fireworksPlatformBaseUrl: "https://api.fireworks.ai/inference/v1",
+  anthropicBaseUrl: "https://api.anthropic.com",
+};
+
+export class ConfigError extends Error {
+  override name = "ConfigError";
+}
+
+export interface LoadConfigOptions {
+  /** Directory that may contain `lithify.config.json`. Defaults to cwd. */
+  dir?: string;
+  /** Explicit config file path; skips discovery in `dir`. */
+  configPath?: string;
+  /** Overrides applied last (e.g. CLI flags). */
+  overrides?: Partial<LithifyConfig>;
+}
+
+/**
+ * Load configuration: defaults, then `lithify.config.json` (if present),
+ * then explicit overrides. Keys never live here — see `loadCredentials`.
+ */
+export function loadConfig(options: LoadConfigOptions = {}): LithifyConfig {
+  const dir = options.dir ?? process.cwd();
+  const configPath =
+    options.configPath ?? path.join(dir, CONFIG_FILE_NAME);
+
+  let fileConfig: Record<string, unknown> = {};
+  if (fs.existsSync(configPath)) {
+    fileConfig = readConfigFile(configPath);
+  }
+
+  return mergeConfig(DEFAULT_CONFIG, fileConfig, options.overrides);
+}
+
+function readConfigFile(configPath: string): Record<string, unknown> {
+  let raw: string;
+  try {
+    raw = fs.readFileSync(configPath, "utf8");
+  } catch (err) {
+    throw new ConfigError(
+      `Cannot read config file ${configPath}: ${errorMessage(err)}`,
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new ConfigError(
+      `Invalid JSON in ${configPath}: ${errorMessage(err)}`,
+    );
+  }
+  if (!isPlainObject(parsed)) {
+    throw new ConfigError(`Config file ${configPath} must contain a JSON object.`);
+  }
+  return parsed;
+}
+
+/** Deep-merge plain objects; arrays and scalars are replaced. */
+export function mergeConfig(
+  base: LithifyConfig,
+  ...layers: Array<Record<string, unknown> | Partial<LithifyConfig> | undefined>
+): LithifyConfig {
+  let result: unknown = structuredClone(base);
+  for (const layer of layers) {
+    if (layer === undefined) continue;
+    result = deepMerge(result, layer as Record<string, unknown>);
+  }
+  validateConfig(result);
+  return result;
+}
+
+function deepMerge(base: unknown, override: Record<string, unknown>): unknown {
+  if (!isPlainObject(base)) return structuredClone(override);
+  const out: Record<string, unknown> = { ...base };
+  for (const [key, value] of Object.entries(override)) {
+    if (value === undefined) continue;
+    const prev = out[key];
+    if (isPlainObject(prev) && isPlainObject(value)) {
+      out[key] = deepMerge(prev, value);
+    } else {
+      out[key] = structuredClone(value);
+    }
+  }
+  return out;
+}
+
+function validateConfig(value: unknown): asserts value is LithifyConfig {
+  if (!isPlainObject(value)) {
+    throw new ConfigError("Config must be an object.");
+  }
+  const providers: readonly string[] = ["nexus", "direct", "mock"];
+  if (typeof value["provider"] !== "string" || !providers.includes(value["provider"])) {
+    throw new ConfigError(
+      `config.provider must be one of ${providers.join(", ")} (got ${JSON.stringify(value["provider"])}).`,
+    );
+  }
+  const positiveInts = [
+    "concurrency",
+    "timeoutMs",
+    "maxRepairAttempts",
+    "recipeTokenBudget",
+    "baselineSampleSize",
+    "uiPort",
+  ] as const;
+  for (const key of positiveInts) {
+    const n = value[key];
+    if (typeof n !== "number" || !Number.isInteger(n) || n < 0) {
+      throw new ConfigError(`config.${key} must be a non-negative integer.`);
+    }
+  }
+  if ((value["concurrency"] as number) < 1) {
+    throw new ConfigError("config.concurrency must be at least 1.");
+  }
+  if (!isPlainObject(value["models"])) {
+    throw new ConfigError("config.models must be an object.");
+  }
+  for (const [id, price] of Object.entries(value["pricing"] as Record<string, unknown>)) {
+    if (
+      !isPlainObject(price) ||
+      typeof price["inputPerMillion"] !== "number" ||
+      typeof price["outputPerMillion"] !== "number"
+    ) {
+      throw new ConfigError(
+        `config.pricing["${id}"] must have numeric inputPerMillion and outputPerMillion.`,
+      );
+    }
+  }
+}
+
+export interface Credentials {
+  fireworksApiKey: string | undefined;
+  anthropicApiKey: string | undefined;
+}
+
+/**
+ * Read API keys from the environment. A `.env` file in `dir` is loaded first
+ * without overriding variables that are already set. Keys are never read from
+ * `lithify.config.json`.
+ */
+export function loadCredentials(
+  dir: string = process.cwd(),
+  env: NodeJS.ProcessEnv = process.env,
+): Credentials {
+  const envPath = path.join(dir, ".env");
+  if (fs.existsSync(envPath)) {
+    applyEnvFile(envPath, env);
+  }
+  return {
+    fireworksApiKey: nonEmpty(env["FIREWORKS_API_KEY"]),
+    anthropicApiKey: nonEmpty(env["ANTHROPIC_API_KEY"]),
+  };
+}
+
+/** Minimal `.env` parser: `KEY=VALUE`, optional `export`, `#` comments, quotes. */
+export function parseEnvFile(content: string): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const match = /^(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*)$/.exec(line);
+    if (!match) continue;
+    const key = match[1];
+    let value = (match[2] ?? "").trim();
+    if (
+      (value.startsWith('"') && value.endsWith('"') && value.length >= 2) ||
+      (value.startsWith("'") && value.endsWith("'") && value.length >= 2)
+    ) {
+      value = value.slice(1, -1);
+    } else {
+      const hash = value.indexOf(" #");
+      if (hash >= 0) value = value.slice(0, hash).trim();
+    }
+    if (key !== undefined) out[key] = value;
+  }
+  return out;
+}
+
+function applyEnvFile(envPath: string, env: NodeJS.ProcessEnv): void {
+  const parsed = parseEnvFile(fs.readFileSync(envPath, "utf8"));
+  for (const [key, value] of Object.entries(parsed)) {
+    if (env[key] === undefined) env[key] = value;
+  }
+}
+
+function nonEmpty(value: string | undefined): string | undefined {
+  return value !== undefined && value.trim() !== "" ? value.trim() : undefined;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}

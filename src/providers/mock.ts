@@ -1,0 +1,77 @@
+import { createHash } from "node:crypto";
+import type { LithifyConfig } from "../config.ts";
+import { computeCost, estimateTokens } from "./cost.ts";
+import { appendCall } from "./call-log.ts";
+import type { CompleteRequest, CompleteResponse, ModelProvider } from "./types.ts";
+
+export interface MockProviderOptions {
+  /** Directory for `.lithify/calls.jsonl`. When set, calls are logged. */
+  lithifyDir?: string;
+}
+
+/**
+ * Deterministic fake provider for tests and offline UI work.
+ *
+ * The response text is derived from a SHA-256 hash of the full request, so the
+ * same request always produces the same reply. Token counts come from the
+ * actual strings and cost is computed from config prices, so cost accounting
+ * can be tested without any network access.
+ */
+export function createMockProvider(
+  config: LithifyConfig,
+  options: MockProviderOptions = {},
+): ModelProvider {
+  return {
+    name: "mock",
+    async complete(req: CompleteRequest): Promise<CompleteResponse> {
+      const startedAt = Date.now();
+      const modelUsed =
+        req.role === "teacher" ? config.models.mockTeacher : config.models.mockStudent;
+
+      const requestHash = hashRequest(req);
+      const text = [
+        `// lithify ${req.role} response`,
+        `// request ${requestHash}`,
+        `// model ${modelUsed}`,
+        `mock output for a request of ${req.messages.length} message(s)`,
+      ].join("\n");
+
+      const inputTokens =
+        estimateTokens(req.system) +
+        req.messages.reduce((sum, m) => sum + estimateTokens(m.content), 0);
+      const outputTokens = estimateTokens(text);
+
+      const response: CompleteResponse = {
+        text,
+        modelUsed,
+        inputTokens,
+        outputTokens,
+        costUsd: computeCost(config.pricing[modelUsed], inputTokens, outputTokens),
+      };
+
+      if (options.lithifyDir !== undefined) {
+        appendCall(options.lithifyDir, {
+          timestamp: new Date().toISOString(),
+          role: req.role,
+          model: response.modelUsed,
+          inputTokens: response.inputTokens,
+          outputTokens: response.outputTokens,
+          costUsd: response.costUsd,
+          latencyMs: Math.max(0, Date.now() - startedAt),
+        });
+      }
+
+      return response;
+    },
+  };
+}
+
+function hashRequest(req: CompleteRequest): string {
+  const payload = JSON.stringify({
+    role: req.role,
+    system: req.system,
+    messages: req.messages,
+    maxTokens: req.maxTokens,
+  });
+  return createHash("sha256").update(payload).digest("hex").slice(0, 16);
+}

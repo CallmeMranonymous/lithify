@@ -1,0 +1,125 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import {
+  ConfigError,
+  DEFAULT_CONFIG,
+  loadConfig,
+  loadCredentials,
+  mergeConfig,
+  parseEnvFile,
+} from "../src/config.ts";
+
+let tmpDir: string;
+
+beforeEach(() => {
+  tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "lithify-config-"));
+});
+
+afterEach(() => {
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+describe("loadConfig", () => {
+  it("returns defaults when no config file exists", () => {
+    const config = loadConfig({ dir: tmpDir });
+    expect(config).toEqual(DEFAULT_CONFIG);
+  });
+
+  it("merges a lithify.config.json over the defaults", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "lithify.config.json"),
+      JSON.stringify({ provider: "mock", concurrency: 9 }),
+    );
+    const config = loadConfig({ dir: tmpDir });
+    expect(config.provider).toBe("mock");
+    expect(config.concurrency).toBe(9);
+    // Untouched defaults survive.
+    expect(config.models.nexusStudent).toBe(DEFAULT_CONFIG.models.nexusStudent);
+    expect(config.recipeTokenBudget).toBe(DEFAULT_CONFIG.recipeTokenBudget);
+  });
+
+  it("deep-merges nested objects like models", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "lithify.config.json"),
+      JSON.stringify({ models: { nexusTeacher: "claude-opus-5-5" } }),
+    );
+    const config = loadConfig({ dir: tmpDir });
+    expect(config.models.nexusTeacher).toBe("claude-opus-5-5");
+    expect(config.models.nexusStudent).toBe("auto");
+  });
+
+  it("rejects invalid JSON", () => {
+    fs.writeFileSync(path.join(tmpDir, "lithify.config.json"), "{nope");
+    expect(() => loadConfig({ dir: tmpDir })).toThrow(ConfigError);
+  });
+
+  it("rejects an unknown provider", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "lithify.config.json"),
+      JSON.stringify({ provider: "skynet" }),
+    );
+    expect(() => loadConfig({ dir: tmpDir })).toThrow(/provider/);
+  });
+
+  it("rejects a bad concurrency value", () => {
+    expect(() =>
+      mergeConfig(DEFAULT_CONFIG, { concurrency: 0 } as Record<string, unknown>),
+    ).toThrow(ConfigError);
+    expect(() =>
+      mergeConfig(DEFAULT_CONFIG, { concurrency: "four" } as Record<string, unknown>),
+    ).toThrow(ConfigError);
+  });
+
+  it("applies overrides last", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, "lithify.config.json"),
+      JSON.stringify({ concurrency: 4 }),
+    );
+    const config = loadConfig({ dir: tmpDir, overrides: { concurrency: 12 } });
+    expect(config.concurrency).toBe(12);
+  });
+});
+
+describe("parseEnvFile", () => {
+  it("parses plain, quoted and commented values", () => {
+    const parsed = parseEnvFile([
+      "# comment",
+      "FIREWORKS_API_KEY=abc123",
+      'ANTHROPIC_API_KEY="sk-ant quoted"',
+      "EMPTY_VALUE=",
+      "export EXPORTED=yes",
+      "TRAILING=stuff  # trailing comment",
+    ].join("\n"));
+    expect(parsed).toEqual({
+      FIREWORKS_API_KEY: "abc123",
+      ANTHROPIC_API_KEY: "sk-ant quoted",
+      EMPTY_VALUE: "",
+      EXPORTED: "yes",
+      TRAILING: "stuff",
+    });
+  });
+});
+
+describe("loadCredentials", () => {
+  it("reads keys from .env without overriding real env vars", () => {
+    fs.writeFileSync(
+      path.join(tmpDir, ".env"),
+      "FIREWORKS_API_KEY=from-file\nANTHROPIC_API_KEY=also-from-file\n",
+    );
+    const env: Record<string, string | undefined> = {
+      FIREWORKS_API_KEY: "from-env",
+    };
+    const creds = loadCredentials(tmpDir, env);
+    expect(creds.fireworksApiKey).toBe("from-env");
+    expect(creds.anthropicApiKey).toBe("also-from-file");
+  });
+
+  it("returns undefined for missing or blank keys", () => {
+    fs.writeFileSync(path.join(tmpDir, ".env"), "ANTHROPIC_API_KEY=   \n");
+    const creds = loadCredentials(tmpDir, {});
+    expect(creds.fireworksApiKey).toBeUndefined();
+    expect(creds.anthropicApiKey).toBeUndefined();
+  });
+});
