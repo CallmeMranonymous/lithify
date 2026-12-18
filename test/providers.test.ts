@@ -125,13 +125,9 @@ describe("getProvider", () => {
     expect(provider.name).toBe("mock");
   });
 
-  it("fails early and clearly for providers from milestone 4", () => {
-    expect(() => getProvider({ ...DEFAULT_CONFIG, provider: "nexus" })).toThrow(
-      /milestone 4/,
-    );
-    expect(() => getProvider({ ...DEFAULT_CONFIG, provider: "direct" })).toThrow(
-      /milestone 4/,
-    );
+  it("builds the nexus and direct providers (construction makes no network calls)", () => {
+    expect(getProvider({ ...DEFAULT_CONFIG, provider: "nexus" }).name).toBe("nexus");
+    expect(getProvider({ ...DEFAULT_CONFIG, provider: "direct" }).name).toBe("direct");
   });
 });
 

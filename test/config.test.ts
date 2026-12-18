@@ -130,6 +130,21 @@ describe("default pricing", () => {
       } as Record<string, unknown>),
     ).toThrow(ConfigError);
   });
+
+  it("prices the live-confirmed ultrafast model and defaults maxCostUsd", () => {
+    expect(DEFAULT_CONFIG.pricing["deepseek-v4p1-flash-1214-ultrafast"]).toEqual({
+      inputPerMillion: 0.375,
+      outputPerMillion: 1.5,
+      cachedReadPerMillion: 0.0075,
+    });
+    expect(DEFAULT_CONFIG.maxCostUsd).toBe(2);
+    expect(() =>
+      mergeConfig(DEFAULT_CONFIG, { maxCostUsd: 0 } as Record<string, unknown>),
+    ).toThrow(ConfigError);
+    expect(() =>
+      mergeConfig(DEFAULT_CONFIG, { maxCostUsd: "free" } as Record<string, unknown>),
+    ).toThrow(ConfigError);
+  });
 });
 
 describe("parseEnvFile", () => {  it("parses plain, quoted and commented values", () => {

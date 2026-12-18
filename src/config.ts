@@ -53,6 +53,12 @@ export interface LithifyConfig {
   recipeTokenBudget: number;
   /** Number of files sampled for the all-teacher baseline estimate. */
   baselineSampleSize: number;
+  /**
+   * Cost ceiling in USD: a run stops before its next model call once the
+   * accumulated cost reaches this. Calls whose model has no price (neither
+   * from the API nor from config) are warned about, not silently free.
+   */
+  maxCostUsd: number;
   /** Port for the local UI (`lithify run --ui`). */
   uiPort: number;
   nexusBaseUrl: string;
@@ -92,6 +98,11 @@ export const DEFAULT_CONFIG: LithifyConfig = {
     "deepseek-v4p1-flash": { inputPerMillion: 0.3, outputPerMillion: 1.2, cachedReadPerMillion: 0.006 },
     "deepseek-v4p1-flash-1017": { inputPerMillion: 0.3, outputPerMillion: 1.2, cachedReadPerMillion: 0.006 },
     "deepseek-v4p1-flash-1214": { inputPerMillion: 0.15, outputPerMillion: 0.6, cachedReadPerMillion: 0.003 },
+    "deepseek-v4p1-flash-1214-ultrafast": {
+      inputPerMillion: 0.375,
+      outputPerMillion: 1.5,
+      cachedReadPerMillion: 0.0075,
+    },
     "kimi-k3": { inputPerMillion: 3, outputPerMillion: 15, cachedReadPerMillion: 0.3 },
     "kimi-k3p1-pro": { inputPerMillion: 2, outputPerMillion: 10, cachedReadPerMillion: 0.2 },
     "mock-teacher": {
@@ -109,6 +120,7 @@ export const DEFAULT_CONFIG: LithifyConfig = {
   migrateTests: false,
   recipeTokenBudget: 3_000,
   baselineSampleSize: 10,
+  maxCostUsd: 2,
   uiPort: 4319,
   nexusBaseUrl: "https://api.fireworks.ai/inference/v1",
   fireworksPlatformBaseUrl: "https://api.fireworks.ai/inference/v1",
@@ -226,6 +238,9 @@ function validateConfig(value: unknown): asserts value is LithifyConfig {
   }
   if (typeof value["migrateTests"] !== "boolean") {
     throw new ConfigError("config.migrateTests must be true or false.");
+  }
+  if (typeof value["maxCostUsd"] !== "number" || !Number.isFinite(value["maxCostUsd"]) || value["maxCostUsd"] <= 0) {
+    throw new ConfigError("config.maxCostUsd must be a positive number.");
   }
   if (!isPlainObject(value["models"])) {
     throw new ConfigError("config.models must be an object.");

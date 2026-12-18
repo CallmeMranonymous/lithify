@@ -7,6 +7,13 @@ import type { CompleteRequest, CompleteResponse, ModelProvider } from "./types.t
 export interface MockProviderOptions {
   /** Directory for `.lithify/calls.jsonl`. When set, calls are logged. */
   lithifyDir?: string;
+  /**
+   * Scripted responses for tests: return the response text for a request, or
+   * undefined to fall back to the default deterministic mock text. The
+   * request (system + messages) is inspectable, so tests can key on the
+   * prompt's file markers and roles.
+   */
+  respond?: (req: CompleteRequest) => string | undefined;
 }
 
 /**
@@ -29,12 +36,15 @@ export function createMockProvider(
         req.role === "teacher" ? config.models.mockTeacher : config.models.mockStudent;
 
       const requestHash = hashRequest(req);
-      const text = [
-        `// lithify ${req.role} response`,
-        `// request ${requestHash}`,
-        `// model ${modelUsed}`,
-        `mock output for a request of ${req.messages.length} message(s)`,
-      ].join("\n");
+      const scripted = options.respond?.(req);
+      const text =
+        scripted ??
+        [
+          `// lithify ${req.role} response`,
+          `// request ${requestHash}`,
+          `// model ${modelUsed}`,
+          `mock output for a request of ${req.messages.length} message(s)`,
+        ].join("\n");
 
       const inputTokens =
         estimateTokens(req.system) +

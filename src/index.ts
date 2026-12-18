@@ -17,20 +17,49 @@ export type {
 } from "./config.ts";
 export {
   appendCall,
+  classifyModel,
   computeCost,
+  CostLimitError,
+  CostTracker,
+  createDirectProvider,
   createMockProvider,
+  createNexusProvider,
   estimateTokens,
   formatCostUsd,
   fromAnthropicUsage,
   fromOpenAIUsage,
   getProvider,
+  HttpError,
+  postJson,
   readCalls,
+  redact,
+  resolveCost,
+  UsageLimitError,
 } from "./providers/index.ts";
 export type {
   AnthropicUsage,
+  DirectProviderOptions,
+  FetchLike,
+  ModelClass,
+  NexusProviderOptions,
   OpenAIUsage,
   TokenUsage,
 } from "./providers/index.ts";
+export { selectCoveringSet, MAX_COVERING_SET_SIZE } from "./recipe/covering.ts";
+export { runRecipeStep } from "./recipe/recipe.ts";
+export type {
+  RecipeFileOutcome,
+  RecipeStepOptions,
+  RecipeStepResult,
+} from "./recipe/recipe.ts";
+export {
+  migrateSystemPrompt,
+  migrateUserPrompt,
+  TARGET_SOURCE_CLOSE,
+  TARGET_SOURCE_OPEN,
+} from "./prompts/migrate.ts";
+export { repairSystemPrompt, repairUserPrompt } from "./prompts/repair.ts";
+export { recipeSystemPrompt, recipeUserPrompt } from "./prompts/recipe.ts";
 export {
   discoverSourceFiles,
   SOURCE_EXTENSIONS,

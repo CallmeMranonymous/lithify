@@ -8,12 +8,14 @@ export interface CallLogEntry {
   /** Fresh input tokens, excluding cache reads/writes (see TokenUsage). */
   inputTokens: number;
   outputTokens: number;
-  cacheReadTokens?: number;
-  cacheWriteTokens?: number;
+  cacheReadTokens?: number | undefined;
+  cacheWriteTokens?: number | undefined;
   costUsd: number | null;
+  costSource?: "api" | "config" | "unpriced" | undefined;
+  modelClass?: "open" | "closed" | undefined;
   latencyMs: number;
   /** Target-repo file the call was made for, when known. */
-  file?: string;
+  file?: string | undefined;
 }
 
 export const CALL_LOG_FILE = "calls.jsonl";

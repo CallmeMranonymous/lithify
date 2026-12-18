@@ -25,6 +25,10 @@ export interface CompleteResponse {
   cacheReadTokens?: number;
   cacheWriteTokens?: number;
   costUsd: number | null;
+  /** Classified from the response's model field, never by role. */
+  modelClass?: "open" | "closed";
+  /** Where the cost came from: the API's usage.cost, config prices, or neither. */
+  costSource?: "api" | "config" | "unpriced";
 }
 
 /**
