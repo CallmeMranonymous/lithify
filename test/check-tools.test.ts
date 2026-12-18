@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import ts from "typescript";
 import {
   buildInstallArgs,
   detectDevDependencies,
@@ -94,18 +95,13 @@ describe("dev dependencies", () => {
     expect(install.outputTail).toContain("network down");
   });
 
-  it("pins TypeScript to the exact version Lithify uses", () => {
-    const installed = (
-      JSON.parse(fs.readFileSync(path.join(REPO_ROOT, "node_modules", "typescript", "package.json"), "utf8")) as {
-        version: string;
-      }
-    ).version;
-    expect(lithifyTypescriptVersion()).toBe(installed);
-    expect(typescriptSpec()).toBe(`typescript@${installed}`);
+  it("pins TypeScript to the exact version Lithify uses (ts.version, not node_modules)", () => {
+    expect(lithifyTypescriptVersion()).toBe(ts.version);
+    expect(typescriptSpec()).toBe(`typescript@${ts.version}`);
 
     const repo = copyFixture();
     const deps = detectDevDependencies(repo);
-    expect(deps).toContain(`typescript@${installed}`);
+    expect(deps).toContain(`typescript@${ts.version}`);
     // Not a bare range — the exact same version Lithify runs on.
     expect(deps).not.toContain("typescript");
   });

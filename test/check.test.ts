@@ -6,6 +6,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { CheckService, checkFile, checkFiles, checkProject } from "../src/check/checker.ts";
 import type { CheckResult } from "../src/check/checker.ts";
 import { findEscapeHatches, strictnessScore } from "../src/check/escapeHatches.ts";
+import type { EscapeHatchKind } from "../src/check/escapeHatches.ts";
 import { containsJsx, planRename } from "../src/check/renames.ts";
 import { loadCheckProject, setupTsconfig } from "../src/check/tsconfig.ts";
 
@@ -307,6 +308,62 @@ describe("escape-hatch regressions: assertion chains and comment trivia", () => 
     expect(findEscapeHatches("a.ts", source)).toEqual([]);
   });
 
+  it("finds directives that only attach to token trivia: .method(), else, commas, ), /> and {/* */} in JSX", () => {
+    const cases: Array<{ label: string; fileName: string; source: string; kind: EscapeHatchKind }> = [
+      {
+        label: "before .method()",
+        fileName: "a.ts",
+        source: 'declare const obj: { m(): void };\nobj\n  // @ts-ignore\n  .m();\n',
+        kind: "ts-ignore",
+      },
+      {
+        label: "before else",
+        fileName: "a.ts",
+        source: 'declare function f(): void;\nif (f() === undefined) {\n  f();\n} else {\n  f();\n}\n// @ts-expect-error\nelse {\n  f();\n}\n',
+        kind: "ts-expect-error",
+      },
+      {
+        label: "after a comma (comma token trailing trivia)",
+        fileName: "a.ts",
+        source: 'declare function g(a: number, b: number): void;\ng(1, // @ts-ignore\n  2);\n',
+        kind: "ts-ignore",
+      },
+      {
+        label: "before )",
+        fileName: "a.ts",
+        source: 'declare function g(a: number): void;\ng(1\n  // @ts-ignore\n);\n',
+        kind: "ts-ignore",
+      },
+      {
+        label: "before /> in JSX",
+        fileName: "a.tsx",
+        source: 'export const el = <div data-x="1"\n  // @ts-ignore\n/>;\n',
+        kind: "ts-ignore",
+      },
+      {
+        label: "as {/* @ts-ignore */} inside JSX",
+        fileName: "a.tsx",
+        source: 'export const ui = (\n  <div>\n    {/* @ts-ignore */}\n  </div>\n);\n',
+        kind: "ts-ignore",
+      },
+    ];
+    for (const { label, fileName, source, kind } of cases) {
+      const kinds = findEscapeHatches(fileName, source).map((h) => h.kind);
+      expect(kinds, label).toEqual([kind]);
+    }
+  });
+
+  it("counts a bodyless declare module as an escape hatch", () => {
+    // Shorthand ambient module: every import from it is implicitly any.
+    expect(findEscapeHatches("a.ts", 'declare module "legacy-lib";\n').map((h) => h.kind)).toEqual([
+      "declare-module",
+    ]);
+    // A real (bodied) ambient module declaration is fine.
+    expect(
+      findEscapeHatches("a.ts", 'declare module "legacy-lib" {\n  export const version: string;\n}\n'),
+    ).toEqual([]);
+  });
+
   it("collects comments only once (leading and trailing trivia deduped)", () => {
     const source = [
       "// header comment",
@@ -440,6 +497,55 @@ describe("checker regressions", () => {
     expect(result.checkedFiles).toEqual(["src/a.ts", "src/b.ts"]); // no duplicates
     expect(result.diagnostics).toHaveLength(1); // the error in b, once
     expect(result.diagnostics[0]).toMatchObject({ file: "src/b.ts", code: 2322 });
+  });
+
+  it("reads each source file at most once per run (counted, not timed)", () => {
+    makeRepo({
+      "src/a.ts": 'export const a: string = "a";\n',
+      "src/b.ts": "export const b: number = 1;\n",
+      "src/c.ts": 'import { a } from "./a.js";\nexport const ca: number = a.length;\n',
+      "src/d.ts": 'import { b } from "./b.js";\nexport const db: number = b + 1;\n',
+    });
+    const reads = new Map<string, number>();
+    const service = new CheckService(tmpDir, {
+      readFile: (file) => {
+        const rel = path.relative(tmpDir, file).split(path.sep).join("/");
+        if (rel.startsWith("src/")) reads.set(rel, (reads.get(rel) ?? 0) + 1);
+        return fs.readFileSync(file, "utf8");
+      },
+    });
+    try {
+      // Checks a and b plus their importers c and d — four files get checked,
+      // hashed and snapshotted, but each must be READ only once.
+      service.checkFiles(["src/a.ts", "src/b.ts"]);
+      expect([...reads.entries()].sort()).toEqual([
+        ["src/a.ts", 1],
+        ["src/b.ts", 1],
+        ["src/c.ts", 1],
+        ["src/d.ts", 1],
+      ]);
+
+      // A second run with no changes reads nothing again (mtime+size cache).
+      const afterFirst = new Map(reads);
+      service.checkFiles(["src/a.ts", "src/b.ts"]);
+      for (const [rel, count] of reads) {
+        expect(count - (afterFirst.get(rel) ?? 0), rel).toBe(0);
+      }
+    } finally {
+      service.dispose();
+    }
+  });
+
+  it("forces checkJs off: errors in unmigrated JavaScript never fail a migrated file", () => {
+    makeRepo({
+      // Unmigrated JS with a JSDoc type that is simply wrong. Under checkJs
+      // this is a semantic error in bad.js; it must not fail the migrated file.
+      "src/bad.js": '/** @type {number} */\nexport const x = "not a number";\n',
+      "src/uses.ts": 'import { x } from "./bad.js";\nexport const n: number = x;\n',
+    });
+    const result = checkFile(tmpDir, "src/uses.ts");
+    expect(result.ok).toBe(true);
+    expect(result.diagnostics.filter((d) => d.file === "src/bad.js")).toEqual([]);
   });
 });
 

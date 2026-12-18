@@ -2,7 +2,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import { builtinModules } from "node:module";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import ts from "typescript";
 import { discoverSourceFiles } from "../scan/discover.ts";
 import { analyzeSource } from "../scan/patterns.ts";
 import { detectTestCommand, isNodeTestCommand } from "./testRunner.ts";
@@ -24,26 +24,18 @@ export type InstallRunner = (
 ) => { status: number | null; stdout: string; stderr: string };
 
 /**
- * The exact TypeScript version Lithify itself runs on, read from Lithify's
- * own installed package. The target repo gets the same version so the
- * compiler that checks files behaves identically to Lithify's.
+ * The exact TypeScript version Lithify itself runs on. `ts.version` (not a
+ * path into node_modules, which does not exist for a global install). The
+ * target repo gets the same version so the compiler that checks files
+ * behaves identically to Lithify's.
  */
-export function lithifyTypescriptVersion(): string | undefined {
-  try {
-    // src/check/deps.ts and dist/check/deps.js are both two levels below the package root.
-    const here = path.dirname(fileURLToPath(import.meta.url));
-    const pkgPath = path.join(here, "..", "..", "node_modules", "typescript", "package.json");
-    const pkg = JSON.parse(fs.readFileSync(pkgPath, "utf8")) as { version?: string };
-    return typeof pkg.version === "string" ? pkg.version : undefined;
-  } catch {
-    return undefined;
-  }
+export function lithifyTypescriptVersion(): string {
+  return ts.version;
 }
 
-/** `typescript@<exact Lithify version>` — or bare `typescript` if unreadable. */
+/** `typescript@<exact Lithify version>`. */
 export function typescriptSpec(): string {
-  const version = lithifyTypescriptVersion();
-  return version !== undefined ? `typescript@${version}` : "typescript";
+  return `typescript@${lithifyTypescriptVersion()}`;
 }
 
 /** Major version of React the repo uses: the installed package first, then

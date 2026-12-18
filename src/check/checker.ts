@@ -38,6 +38,8 @@ export interface CheckResult {
  * The full strictness family, enforced in code on every check regardless of
  * what the repo's own tsconfig says. `strict: true` alone can be weakened by
  * an explicit `strictNullChecks: false` (etc.) further down the config chain.
+ * `checkJs` stays false so errors in *unmigrated* JavaScript never fail a
+ * migrated file.
  */
 export const STRICT_OVERRIDES = {
   strict: true,
@@ -49,10 +51,68 @@ export const STRICT_OVERRIDES = {
   noImplicitThis: true,
   useUnknownInCatchVariables: true,
   alwaysStrict: true,
+  checkJs: false,
 } as const;
 
 export function enforceStrictOptions(options: ts.CompilerOptions): ts.CompilerOptions {
   return { ...options, ...STRICT_OVERRIDES, allowJs: true, noEmit: true };
+}
+
+/**
+ * Reads and hashes each file at most once per (mtime, size): the language
+ * service asks for a version *and* a snapshot of every script file, and the
+ * escape-hatch pass re-reads the changed files — all through this cache, so a
+ * run touches each file's contents once even when it is checked, hashed and
+ * snapshot at different points.
+ */
+class ScriptFileCache {
+  private readonly entries = new Map<
+    string,
+    { mtimeMs: number; size: number; content: string; hash: string }
+  >();
+
+  constructor(private readonly readFile: (file: string) => string) {}
+
+  get(fileName: string): { content: string; hash: string } | undefined {
+    const key = canonicalKey(fileName);
+    let stat: fs.Stats;
+    try {
+      stat = fs.statSync(fileName);
+    } catch {
+      return undefined;
+    }
+    const cached = this.entries.get(key);
+    if (
+      cached !== undefined &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size
+    ) {
+      return cached;
+    }
+    let content: string;
+    try {
+      content = this.readFile(fileName);
+    } catch {
+      return undefined;
+    }
+    const entry = {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      content,
+      hash: createHash("sha1").update(content).digest("hex"),
+    };
+    this.entries.set(key, entry);
+    return entry;
+  }
+}
+
+function canonicalKey(fileName: string): string {
+  const resolved = path.resolve(fileName);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function defaultReadFile(file: string): string {
+  return fs.readFileSync(file, "utf8");
 }
 
 const SOURCE_EXTS = new Set([".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts"]);
@@ -69,17 +129,24 @@ type Scope = "importers" | "project";
  * files instead of rebuilding the whole program every time. Files are
  * content-hashed for versioning, so edits are always picked up.
  */
+export interface CheckServiceOptions {
+  /** File reader, overridable for tests (read counting). Default: fs. */
+  readFile?: (file: string) => string;
+}
+
 export class CheckService {
   private readonly absRoot: string;
   private languageService: ts.LanguageService | undefined;
   private documentRegistry: ts.DocumentRegistry | undefined;
+  private readonly scripts: ScriptFileCache;
   /** Updated before every run; the host closure reads these, so a long-lived
    *  service always sees the current root names and options. */
   private currentRootNames: string[] = [];
   private currentOptions: ts.CompilerOptions = {};
 
-  constructor(repoRoot: string) {
+  constructor(repoRoot: string, options: CheckServiceOptions = {}) {
     this.absRoot = path.resolve(repoRoot);
+    this.scripts = new ScriptFileCache(options.readFile ?? defaultReadFile);
   }
 
   /** Check specific files plus their direct importers. */
@@ -204,18 +271,20 @@ export class CheckService {
       }
     }
 
-    // Semantic diagnostics are only meaningful for checked TypeScript files
-    // (JS is unchecked without checkJs) — or wherever the repo enables checkJs.
-    const checkJs = options.checkJs === true;
-    const semanticFor = (fileName: string): boolean =>
-      checkJs || /\.(ts|tsx|mts|cts)$/i.test(fileName);
+    // Semantic diagnostics are only meaningful for checked TypeScript files:
+    // checkJs is forced false (STRICT_OVERRIDES), so errors in unmigrated
+    // JavaScript never fail a migrated file.
+    const semanticFor = (fileName: string): boolean => /\.(ts|tsx|mts|cts)$/i.test(fileName);
 
+    // Program-level diagnostics: the language service's own diagnostic
+    // methods re-synchronise the host on every call (re-reading every file
+    // per checked file); the program's methods do not.
     for (const [k, rel] of checkedKeys) {
       const sf = sourceFileByKey.get(k);
       if (sf === undefined) continue;
       const all = [
-        ...languageService.getSyntacticDiagnostics(sf.fileName),
-        ...(semanticFor(sf.fileName) ? languageService.getSemanticDiagnostics(sf.fileName) : []),
+        ...program.getSyntacticDiagnostics(sf),
+        ...(semanticFor(sf.fileName) ? program.getSemanticDiagnostics(sf) : []),
       ];
       for (const d of all) {
         if (d.category !== ts.DiagnosticCategory.Error) continue;
@@ -235,7 +304,7 @@ export class CheckService {
         });
       }
     }
-    for (const d of languageService.getCompilerOptionsDiagnostics()) {
+    for (const d of program.getOptionsDiagnostics()) {
       if (d.category !== ts.DiagnosticCategory.Error) continue;
       diagnostics.push({
         file: "(config)",
@@ -249,15 +318,18 @@ export class CheckService {
       (a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.column - b.column || a.code - b.code,
     );
 
-    // Escape hatches are evaluated on the changed/migrated files only.
+    // Escape hatches are evaluated on the changed/migrated files only. The
+    // contents come through the script cache, so a changed file that was
+    // already read for the check is not read again.
     const escapeHatches: EscapeHatch[] = [];
     const perFileScore: number[] = [];
     for (const abs of changedAbs) {
-      if (!presentKeys.has(this.key(abs))) {
+      const cached = this.scripts.get(abs);
+      if (!presentKeys.has(this.key(abs)) || cached === undefined) {
         perFileScore.push(0);
         continue;
       }
-      const hatches = findEscapeHatches(abs, fs.readFileSync(abs, "utf8"));
+      const hatches = findEscapeHatches(abs, cached.content);
       escapeHatches.push(...hatches);
       perFileScore.push(strictnessScore(hatches.length));
     }
@@ -302,19 +374,10 @@ export class CheckService {
 
     const host: ts.LanguageServiceHost = {
       getScriptFileNames: () => this.currentRootNames,
-      getScriptVersion: (fileName) => {
-        try {
-          return createHash("sha1").update(fs.readFileSync(fileName, "utf8")).digest("hex");
-        } catch {
-          return "0";
-        }
-      },
+      getScriptVersion: (fileName) => this.scripts.get(fileName)?.hash ?? "0",
       getScriptSnapshot: (fileName) => {
-        try {
-          return ts.ScriptSnapshot.fromString(fs.readFileSync(fileName, "utf8"));
-        } catch {
-          return undefined;
-        }
+        const entry = this.scripts.get(fileName);
+        return entry !== undefined ? ts.ScriptSnapshot.fromString(entry.content) : undefined;
       },
       getCompilationSettings: () => this.currentOptions,
       getDefaultLibFileName: (opts) => ts.getDefaultLibFilePath(opts),

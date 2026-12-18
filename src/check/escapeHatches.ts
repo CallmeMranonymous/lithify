@@ -7,7 +7,8 @@ export type EscapeHatchKind =
   | "as-unknown-as"
   | "ts-ignore"
   | "ts-expect-error"
-  | "ts-nocheck";
+  | "ts-nocheck"
+  | "declare-module";
 
 export interface EscapeHatch {
   kind: EscapeHatchKind;
@@ -114,6 +115,12 @@ export function findEscapeHatches(fileName: string, source: string): EscapeHatch
   };
 
   const visit = (node: ts.Node): void => {
+    // A bodyless `declare module "x";` (shorthand ambient module) makes every
+    // import from "x" implicitly `any` — an escape hatch.
+    if (ts.isModuleDeclaration(node) && node.body === undefined) {
+      add("declare-module", node.getStart(sourceFile), node.getEnd() - node.getStart(sourceFile));
+      return;
+    }
     if (isAssertion(node)) {
       if (enclosingAssertion(node) === undefined) processAssertionChain(node);
       // Non-head links are handled by their chain's head.
@@ -149,6 +156,10 @@ export function findEscapeHatches(fileName: string, source: string): EscapeHatch
     }
   };
 
+  // Walk with getChildren (not forEachChild): getChildren yields every token
+  // node — dot tokens, commas, parens, `else`, `/>`, JSX expression braces —
+  // whose leading/trailing trivia can hold directives that forEachChild never
+  // reaches.
   const walkTrivia = (node: ts.Node): void => {
     for (const range of ts.getLeadingCommentRanges(source, node.getFullStart()) ?? []) {
       recordComment(range);
@@ -156,7 +167,7 @@ export function findEscapeHatches(fileName: string, source: string): EscapeHatch
     for (const range of ts.getTrailingCommentRanges(source, node.getEnd()) ?? []) {
       recordComment(range);
     }
-    ts.forEachChild(node, walkTrivia);
+    for (const child of node.getChildren(sourceFile)) walkTrivia(child);
   };
   walkTrivia(sourceFile);
 
