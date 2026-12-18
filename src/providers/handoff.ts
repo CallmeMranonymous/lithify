@@ -7,7 +7,7 @@ import { appendCall, fileFields } from "./call-log.ts";
 import { classifyModel } from "./models.ts";
 import { computeCost, estimateTokens } from "./cost.ts";
 import type { TokenUsage } from "./cost.ts";
-import { parseTeacherResponse } from "./teacherResponse.ts";
+import { parseRuleProposals, parseTeacherResponse } from "./teacherResponse.ts";
 import type { ParsedTeacherResponse } from "./teacherResponse.ts";
 import type { TeacherChannel, TeacherReply, TeacherRequest } from "./teacher.ts";
 
@@ -24,6 +24,8 @@ export interface PendingRequest {
   /** Repo-relative paths. */
   requestFile: string;
   responseFile: string;
+  /** Target paths the request covers, when known. */
+  files?: readonly string[];
 }
 
 /** Why a file failed, as shown to the teacher in a repair request. Persisted
@@ -171,6 +173,21 @@ export function createHandoffTeacherChannel(
     const formatHelp =
       request.kind === "recipe"
         ? ["- The recipe markdown itself, nothing else."]
+        : request.kind === "batch-repair"
+          ? [
+              "- For each file marked FIX WITH EDITS: search/replace edits against the",
+              "  student's version shown below:",
+              ...EDIT_FORMAT_EXAMPLE.split("\n").map((line) => `  ${line}`),
+              "  Each SEARCH text must appear EXACTLY ONCE in that file's student version.",
+              "- For each file marked WRITE THE WHOLE FILE: the complete file:",
+              '  <lithify-file path="src/lib/example.ts">',
+              "  …the complete file content…",
+              "  </lithify-file>",
+              "",
+              "- General rules the recipe is missing (types only), naming the file",
+              "  whose repair taught them:",
+              '  <lithify-recipe-rule file="src/lib/example.ts">…one concise rule…</lithify-recipe-rule>',
+            ]
         : request.kind === "covering-set"
           ? [
               "- One block per migrated file, with the EXACT target path and the",
@@ -273,13 +290,18 @@ export function createHandoffTeacherChannel(
               "The repo may have changed since the request was written.",
           );
         }
-        logHandoffCall(options, request, value);
+        const estimate = logHandoffCall(options, request, value);
+        clearPendingFile(absRoot, requestId);
         return {
           text: value.body,
           files: value.files,
           edits: value.edits,
           rules: value.rules,
+          ruleProposals: parseRuleProposals(value.body),
           modelUsed: value.model,
+          costUsd: estimate.costUsd,
+          costSource: estimate.costSource,
+          requestId,
         };
       }
 
@@ -290,32 +312,26 @@ export function createHandoffTeacherChannel(
         .split(path.sep)
         .join("/");
       const requestFile = writeRequestFile(sequence, request, requestId, hash, responseFile);
-
-      const state = this.readState();
-      if (state === undefined) {
-        throw new Error(
-          "Handoff run state is missing: start the step with `lithify recipe <repo> --teacher handoff` first.",
-        );
-      }
-      state.pending = {
+      const pending: PendingRequest = {
         requestId,
         kind: request.kind,
         inputHash: hash,
         requestFile,
         responseFile,
+        ...(request.files !== undefined ? { files: request.files } : {}),
       };
-      this.writeState(state);
 
-      throw new TeacherHandoffInterrupt(
-        {
-          requestId,
-          kind: request.kind,
-          inputHash: hash,
-          requestFile,
-          responseFile,
-        },
-        absRoot,
-      );
+      // The pending request is always recorded in .lithify/teacher/pending.json
+      // (pipeline repairs happen after the recipe step is done); the recipe
+      // step's run state also carries it while that step is in progress.
+      writePendingFile(absRoot, pending);
+      const state = this.readState();
+      if (state !== undefined && state.stepPosition !== "done") {
+        state.pending = pending;
+        this.writeState(state);
+      }
+
+      throw new TeacherHandoffInterrupt(pending, absRoot);
     },
   };
 }
@@ -327,8 +343,7 @@ function logHandoffCall(
   options: HandoffTeacherOptions,
   request: TeacherRequest,
   value: { model: string; body: string },
-): void {
-  if (options.lithifyDir === undefined) return;
+): { costUsd: number | null; costSource: string } {
   const usage: TokenUsage = {
     inputTokens: estimateTokens(request.system) + estimateTokens(request.user),
     cacheReadTokens: 0,
@@ -336,6 +351,8 @@ function logHandoffCall(
     outputTokens: estimateTokens(value.body),
   };
   const costUsd = computeCost(options.config.pricing[value.model], usage);
+  const costSource = costUsd === null ? "unpriced" : "handoff-estimate";
+  if (options.lithifyDir === undefined) return { costUsd, costSource };
   appendCall(options.lithifyDir, {
     timestamp: new Date().toISOString(),
     role: "teacher",
@@ -349,4 +366,48 @@ function logHandoffCall(
     latencyMs: 0,
     ...fileFields(request.files),
   });
+  return { costUsd, costSource };
+}
+
+export const PENDING_FILE = path.join(TEACHER_DIR, "pending.json");
+
+/** The teacher request currently waiting for a response, if any: the
+ *  pipeline-wide pending file, else a recipe step's run state. */
+export function readPendingRequest(repoRoot: string): PendingRequest | undefined {
+  const absRoot = path.resolve(repoRoot);
+  const pendingFile = path.join(absRoot, PENDING_FILE);
+  if (fs.existsSync(pendingFile)) {
+    try {
+      return JSON.parse(fs.readFileSync(pendingFile, "utf8")) as PendingRequest;
+    } catch {
+      return undefined;
+    }
+  }
+  const runState = path.join(absRoot, RUN_STATE_FILE);
+  if (fs.existsSync(runState)) {
+    try {
+      const state = JSON.parse(fs.readFileSync(runState, "utf8")) as RunState;
+      if (state.stepPosition !== "done") return state.pending;
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function writePendingFile(absRoot: string, pending: PendingRequest): void {
+  const file = path.join(absRoot, PENDING_FILE);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(pending, null, 2) + "\n", "utf8");
+}
+
+function clearPendingFile(absRoot: string, requestId: string): void {
+  const file = path.join(absRoot, PENDING_FILE);
+  if (!fs.existsSync(file)) return;
+  try {
+    const pending = JSON.parse(fs.readFileSync(file, "utf8")) as PendingRequest;
+    if (pending.requestId === requestId) fs.rmSync(file);
+  } catch {
+    fs.rmSync(file);
+  }
 }

@@ -13,6 +13,7 @@ import type { RuntimeCheck } from "../check/runtimeEquivalence.ts";
 import { loadTargetConfig } from "../config.ts";
 import type { LithifyConfig } from "../config.ts";
 import { estimateTokens } from "../providers/cost.ts";
+import { CostLimitError, UsageLimitError } from "../providers/http.ts";
 import { TeacherHandoffInterrupt, clearRunState } from "../providers/handoff.ts";
 import type { FailInfo, RunState } from "../providers/handoff.ts";
 import { createMockProvider } from "../providers/mock.ts";
@@ -360,6 +361,13 @@ export async function runRecipeStep(repoRoot: string, options: RecipeStepOptions
     // Outside changes: stop and change nothing (the run can be resumed once
     // the files are restored).
     if (err instanceof DriftError) throw err;
+    // Usage/cost limit: roll back cleanly, then let the caller print the one
+    // short line (with the local reset time) instead of a failure dump.
+    if (err instanceof UsageLimitError || err instanceof CostLimitError) {
+      mergeRollback(restoredSoFar, guard.rollback());
+      clearRunState(absRoot);
+      throw err;
+    }
     const rollback = mergeRollback(restoredSoFar, guard.rollback());
     const archived = clearRunState(absRoot);
     const message = err instanceof Error ? err.message : String(err);

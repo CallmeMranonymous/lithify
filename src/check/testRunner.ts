@@ -63,14 +63,60 @@ export function adaptTestCommand(command: string): string {
   return trimmed.replace(/^(node|nodejs)(\s+|$)/, "node --import tsx$2");
 }
 
-/** Parse pass/fail counts from Node test reporter output (spec or TAP). */
+/** Strip ANSI colour/style escape sequences (mocha, vitest, jest colour). */
+export function stripAnsi(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
+}
+
+/**
+ * Parse pass/fail counts from common test reporters, colours stripped:
+ * - Node's test runner (spec: "ℹ pass 4", TAP: "# pass 4");
+ * - mocha (any reporter, incl. dot): "323 passing (702ms)", "2 failing" —
+ *   mocha omits the "failing" line when nothing failed, which means 0;
+ * - vitest: "Tests  10 passed | 2 failed (12)";
+ * - jest: "Tests:       2 failed, 10 passed, 12 total".
+ */
 export function parseTestSummary(output: string): { passed: number | null; failed: number | null } {
-  const passMatch = /(?:^|\n)\s*(?:ℹ|#)\s*pass\s+(\d+)/.exec(output);
-  const failMatch = /(?:^|\n)\s*(?:ℹ|#)\s*fail\s+(\d+)/.exec(output);
-  return {
-    passed: passMatch ? Number(passMatch[1]) : null,
-    failed: failMatch ? Number(failMatch[1]) : null,
-  };
+  const text = stripAnsi(output);
+
+  const nodePass = /(?:^|\n)\s*(?:ℹ|#)\s*pass\s+(\d+)/.exec(text);
+  const nodeFail = /(?:^|\n)\s*(?:ℹ|#)\s*fail\s+(\d+)/.exec(text);
+  if (nodePass !== null || nodeFail !== null) {
+    return { passed: nodePass ? Number(nodePass[1]) : null, failed: nodeFail ? Number(nodeFail[1]) : null };
+  }
+
+  const mochaPass = /(?:^|\n)\s*(\d+)\s+passing\b/.exec(text);
+  const mochaFail = /(?:^|\n)\s*(\d+)\s+failing\b/.exec(text);
+  if (mochaPass !== null || mochaFail !== null) {
+    return { passed: mochaPass ? Number(mochaPass[1]) : 0, failed: mochaFail ? Number(mochaFail[1]) : 0 };
+  }
+
+  const vitest = /(?:^|\n)\s*Tests\s+(.*?)\(\d+\)/.exec(text);
+  if (vitest !== null) {
+    const line = vitest[1] ?? "";
+    const passed = /(\d+)\s+passed/.exec(line);
+    const failed = /(\d+)\s+failed/.exec(line);
+    return { passed: passed ? Number(passed[1]) : 0, failed: failed ? Number(failed[1]) : 0 };
+  }
+
+  const jest = /(?:^|\n)\s*Tests:\s+(.*?\d+\s+total)/.exec(text);
+  if (jest !== null) {
+    const line = jest[1] ?? "";
+    const passed = /(\d+)\s+passed/.exec(line);
+    const failed = /(\d+)\s+failed/.exec(line);
+    return { passed: passed ? Number(passed[1]) : 0, failed: failed ? Number(failed[1]) : 0 };
+  }
+
+  return { passed: null, failed: null };
+}
+
+/** Fill in counts a stored result is missing (e.g. a baseline recorded by an
+ *  older Lithify that could not read mocha's output) from its output tail. */
+export function withParsedCounts<T extends { passed: number | null; failed: number | null; outputTail?: string }>(run: T): T {
+  if ((run.passed !== null && run.failed !== null) || run.outputTail === undefined) return run;
+  const parsed = parseTestSummary(run.outputTail);
+  return { ...run, passed: run.passed ?? parsed.passed, failed: run.failed ?? parsed.failed };
 }
 
 export interface RunTestOptions {
@@ -143,12 +189,14 @@ export function classifyTestResult(
   baseline: TestRunResult | undefined,
   current: TestRunResult,
 ): TestVerdict {
-  if (current.ok) {
-    return baseline !== undefined && !baseline.ok ? "fixed" : "pass";
+  const base = baseline !== undefined ? withParsedCounts(baseline) : undefined;
+  const now = withParsedCounts(current);
+  if (now.ok) {
+    return base !== undefined && !base.ok ? "fixed" : "pass";
   }
-  if (baseline !== undefined && !baseline.ok) {
-    if (baseline.failed === null || current.failed === null) return "unknown";
-    if (current.failed > baseline.failed) return "new-failure";
+  if (base !== undefined && !base.ok) {
+    if (base.failed === null || now.failed === null) return "unknown";
+    if (now.failed > base.failed) return "new-failure";
     return "same-as-baseline";
   }
   return "new-failure";

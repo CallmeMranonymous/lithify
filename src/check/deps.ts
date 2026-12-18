@@ -170,16 +170,58 @@ function readPackageJson(absRoot: string): Record<string, unknown> | undefined {
   }
 }
 
+export interface NpmInvocation {
+  command: string;
+  args: string[];
+}
+
+/**
+ * How to run npm without passing unescaped arguments through a shell
+ * (Node's DEP0190). npm is run as `node npm-cli.js …` — npm's own entry
+ * point — so no shell is involved, on Windows too (where `npm` is a .cmd
+ * file that would otherwise need one). The last-resort Windows fallback
+ * runs cmd.exe directly (shell: false) with ONE pre-quoted command string,
+ * never separate unescaped arguments through a shell.
+ */
+export function npmInvocation(
+  args: readonly string[],
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  execPath: string = process.execPath,
+): NpmInvocation {
+  const candidates = [
+    env["npm_execpath"],
+    path.join(path.dirname(execPath), "node_modules", "npm", "bin", "npm-cli.js"),
+    path.join(path.dirname(execPath), "..", "lib", "node_modules", "npm", "bin", "npm-cli.js"),
+  ];
+  for (const candidate of candidates) {
+    if (candidate !== undefined && /npm-cli\.js$/i.test(candidate) && fs.existsSync(candidate)) {
+      return { command: process.execPath, args: [candidate, ...args] };
+    }
+  }
+  if (platform !== "win32") return { command: "npm", args: [...args] };
+  return {
+    command: env["ComSpec"] ?? "cmd.exe",
+    args: ["/d", "/s", "/c", ["npm.cmd", ...args.map(quoteForCmd)].join(" ")],
+  };
+}
+
+/** Quote one argument for cmd.exe (standard Windows command-line quoting). */
+export function quoteForCmd(arg: string): string {
+  if (/^[A-Za-z0-9@._/:=+-]+$/.test(arg)) return arg;
+  return `"${arg.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1")}"`;
+}
+
 function defaultInstallRunner(
-  command: string,
+  _command: string,
   args: readonly string[],
   cwd: string,
 ): { status: number | null; stdout: string; stderr: string } {
-  const res = spawnSync(command, [...args], {
+  const npm = npmInvocation(args);
+  const res = spawnSync(npm.command, npm.args, {
     cwd,
     encoding: "utf8",
     timeout: 300_000,
-    shell: process.platform === "win32",
     env: process.env,
   });
   return { status: res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };

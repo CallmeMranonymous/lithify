@@ -13,10 +13,12 @@ import {
 } from "./pipeline/run.ts";
 import type { PipelineResult } from "./pipeline/run.ts";
 import { readPipelineState } from "./pipeline/state.ts";
+import { UsageLimitError } from "./providers/http.ts";
 import {
   HANDOFF_EXIT_CODE,
   TeacherHandoffInterrupt,
   createHandoffTeacherChannel,
+  readPendingRequest,
 } from "./providers/handoff.ts";
 import type { PendingRequest, RunState } from "./providers/handoff.ts";
 import { parseTeacherResponse } from "./providers/teacherResponse.ts";
@@ -40,6 +42,7 @@ const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "ui",
   "limit",
   "measure-baseline",
+  "repair-only",
   "speed",
   "version",
   "help",
@@ -72,7 +75,10 @@ Options:
                     writes request files, waits (exit code ${HANDOFF_EXIT_CODE}),
                     and validates the response files. Student calls unchanged.
   --ui              Open the local UI while running
-  --limit <n>       Migrate at most n files
+  --limit <n>       Migrate at most n files. A finished limited run continues
+                    with the next n files on the same branch and recipe.
+  --repair-only     Repair failed files from an earlier run with the teacher;
+                    no student calls.
   --measure-baseline  Estimate an all-teacher cost from a sample (sample size
                       comes from config.baselineSampleSize)
   --speed <n>       Replay speed multiplier (replay only)
@@ -182,6 +188,10 @@ async function runRecipe(repoRoot: string, flags: Map<string, string | boolean>)
       printHandoffInstructions(err);
       return HANDOFF_EXIT_CODE;
     }
+    if (err instanceof UsageLimitError) {
+      process.stdout.write(`${err.message}\n`);
+      return STOPPED_EXIT_CODE;
+    }
     process.stderr.write(`Recipe step failed: ${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
   }
@@ -189,6 +199,20 @@ async function runRecipe(repoRoot: string, flags: Map<string, string | boolean>)
 
 async function runRun(repoRoot: string, flags: Map<string, string | boolean>): Promise<number> {
   const existing = readPipelineState(repoRoot);
+  const saved =
+    existing !== undefined
+      ? {
+          provider: existing.options.provider as ProviderName,
+          teacherMode: existing.options.teacherMode as TeacherMode,
+        }
+      : undefined;
+  if (flags.get("repair-only") === true) {
+    if (existing === undefined) {
+      process.stderr.write(`Nothing to repair: there is no Lithify run in ${repoRoot} yet.\n`);
+      return 1;
+    }
+    return runPipelineCli(repoRoot, configFor(repoRoot, flags, saved), undefined, { repairOnly: true });
+  }
   if (existing !== undefined && !existing.done) {
     process.stderr.write(
       `A Lithify run is already in progress on branch ${existing.branch}. Continue it with:\n  lithify resume <repo>\n`,
@@ -197,13 +221,17 @@ async function runRun(repoRoot: string, flags: Map<string, string | boolean>): P
   }
   const limitFlag = flags.get("limit");
   const limit = typeof limitFlag === "string" ? Number(limitFlag) : undefined;
-  return runPipelineCli(repoRoot, configFor(repoRoot, flags), limit);
+  // A finished run (e.g. a --limit run) continues on the same branch and
+  // recipe, attempting only files not planned before — never a new recipe.
+  const continueRun = existing !== undefined && existing.done;
+  return runPipelineCli(repoRoot, configFor(repoRoot, flags, saved), limit, { continueRun });
 }
 
 async function runPipelineCli(
   repoRoot: string,
   config: ReturnType<typeof configFor>,
   limit: number | undefined,
+  runOptions: { continueRun?: boolean; repairOnly?: boolean } = {},
 ): Promise<number> {
   const teacher = teacherChannelFor(repoRoot, config);
   const student = getProvider(config, { lithifyDir: path.join(repoRoot, ".lithify") });
@@ -213,6 +241,8 @@ async function runPipelineCli(
       teacher,
       student,
       limit,
+      ...(runOptions.continueRun === true ? { continueRun: true } : {}),
+      ...(runOptions.repairOnly === true ? { repairOnly: true } : {}),
       onProgress: (message) => process.stdout.write(`${message}\n`),
     });
     process.stdout.write(formatPipelineResult(result));
@@ -223,10 +253,18 @@ async function runPipelineCli(
       return HANDOFF_EXIT_CODE;
     }
     if (err instanceof PipelineStopped) {
-      process.stdout.write(
-        `Stopped cleanly (${err.reason}): ${err.message}\n` +
-          "Progress is saved; finished files will not be repeated. Continue with:\n  lithify resume <repo>\n",
-      );
+      if (err.reason === "usage-limit") {
+        process.stdout.write(`${err.message}\n`);
+      } else {
+        process.stdout.write(
+          `Stopped cleanly (${err.reason}): ${err.message}\n` +
+            "Progress is saved; finished files will not be repeated. Continue with:\n  lithify resume <repo>\n",
+        );
+      }
+      return STOPPED_EXIT_CODE;
+    }
+    if (err instanceof UsageLimitError) {
+      process.stdout.write(`${err.message}\n`);
       return STOPPED_EXIT_CODE;
     }
     process.stderr.write(`Run failed: ${err instanceof Error ? err.message : String(err)}\n`);
@@ -241,7 +279,8 @@ function formatPipelineResult(result: PipelineResult): string {
     `Run complete on branch ${state.branch} (base ${state.baseBranch} @ ${state.baseCommit.slice(0, 8)}).`,
     `  teacher (covering set): ${Object.keys(state.coveringTargets).length} migrated` +
       (Object.keys(state.coveringNeedsHuman).length > 0 ? `, ${Object.keys(state.coveringNeedsHuman).length} needs-human` : ""),
-    `  student: ${result.passed.length} migrated, ${result.failed.length} left as JS` +
+    `  student: ${result.passed.length} first-try, ${result.repaired.length} repaired, ${result.needsHuman.length} needs-human` +
+      (result.failed.length > 0 ? `, ${result.failed.length} awaiting repair` : "") +
       ((state.plan?.excludedByLimit ?? 0) > 0 ? `; ${state.plan!.excludedByLimit} not attempted (--limit)` : ""),
   ];
   if (state.testBaseline !== undefined && state.testBaseline !== null) {
@@ -257,8 +296,12 @@ function formatPipelineResult(result: PipelineResult): string {
     );
   }
   if (result.failed.length > 0) {
-    lines.push("", "Left as JS for repair (milestone 6):");
+    lines.push("", "Failed, waiting for a teacher repair:");
     for (const rec of result.failed) lines.push(`  ${rec.from} [${rec.status}]: ${rec.reasons[0] ?? "failed"}`);
+  }
+  if (result.needsHuman.length > 0) {
+    lines.push("", "Needs human (original JS restored):");
+    for (const rec of result.needsHuman) lines.push(`  ${rec.from} [${rec.status}]: ${rec.reasons[0] ?? "failed"}`);
   }
   lines.push("", "Per-attempt log: .lithify/attempts.jsonl; calls: .lithify/calls.jsonl", "");
   return lines.join("\n");
@@ -268,18 +311,24 @@ async function runResume(repoRoot: string): Promise<number> {
   const pipeline = readPipelineState(repoRoot);
   const state = readRunState(repoRoot);
 
-  // A pipeline run (`lithify run`) in progress: validate any pending teacher
-  // response, then continue the pipeline with its saved options.
-  if (pipeline !== undefined && !pipeline.done) {
-    if (state !== undefined && state.stepPosition !== "done" && state.pending !== undefined) {
-      const invalid = validatePendingResponse(repoRoot, state.pending);
+  // A pipeline run (`lithify run`, or a `--repair-only` pass) in progress or
+  // paused at a handoff: validate any pending teacher response, then continue
+  // with its saved options.
+  const repairOnly = pipeline?.activeCommand === "repair-only";
+  if (pipeline !== undefined && (!pipeline.done || repairOnly)) {
+    const pending = readPendingRequest(repoRoot);
+    if (pending !== undefined) {
+      const invalid = validatePendingResponse(repoRoot, pending);
       if (invalid !== undefined) return invalid;
     }
     const config = configFor(repoRoot, undefined, {
       provider: pipeline.options.provider as ProviderName,
       teacherMode: pipeline.options.teacherMode as TeacherMode,
     });
-    return runPipelineCli(repoRoot, config, pipeline.options.limit ?? undefined);
+    return runPipelineCli(repoRoot, config, pipeline.options.limit ?? undefined, {
+      ...(repairOnly ? { repairOnly: true } : {}),
+      ...(!repairOnly && pipeline.done ? { continueRun: true } : {}),
+    });
   }
 
   if (state === undefined) {
@@ -318,6 +367,10 @@ async function runResume(repoRoot: string): Promise<number> {
       if (err instanceof TeacherHandoffInterrupt) {
         printHandoffInstructions(err);
         return HANDOFF_EXIT_CODE;
+      }
+      if (err instanceof UsageLimitError) {
+        process.stdout.write(`${err.message}\n`);
+        return STOPPED_EXIT_CODE;
       }
       process.stderr.write(`Resume failed: ${err instanceof Error ? err.message : String(err)}\n`);
       return 1;

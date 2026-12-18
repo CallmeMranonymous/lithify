@@ -1,7 +1,7 @@
 import type { SearchReplaceEdit } from "../apply/edits.ts";
 import { estimateTokens } from "./cost.ts";
 import type { ModelProvider } from "./types.ts";
-import { parseTeacherBlocks, stripCodeFence } from "./teacherResponse.ts";
+import { parseRuleProposals, parseTeacherBlocks, stripCodeFence } from "./teacherResponse.ts";
 import type { TeacherFileBlock } from "./teacherResponse.ts";
 
 export type TeacherRequestKind =
@@ -25,7 +25,14 @@ export interface TeacherReply {
   files: TeacherFileBlock[];
   edits: SearchReplaceEdit[];
   rules: string[];
+  /** Rules with the file that taught them (when the teacher named it). */
+  ruleProposals: Array<{ rule: string; file?: string }>;
   modelUsed: string;
+  /** Cost of the whole (grouped) request: real for API, estimated for handoff. */
+  costUsd: number | null;
+  costSource: string | null;
+  /** Request id (handoff) for the attempt log. */
+  requestId?: string;
 }
 
 /**
@@ -77,7 +84,16 @@ export function createApiTeacherChannel(provider: ModelProvider): TeacherChannel
       ) {
         files.push({ path: request.files[0]!, content: stripCodeFence(response.text) + "\n" });
       }
-      return { text: stripCodeFence(response.text), files, edits, rules, modelUsed: response.modelUsed };
+      return {
+        text: stripCodeFence(response.text),
+        files,
+        edits,
+        rules,
+        ruleProposals: parseRuleProposals(response.text),
+        modelUsed: response.modelUsed,
+        costUsd: response.costUsd,
+        costSource: response.costSource ?? null,
+      };
     },
   };
 }

@@ -1,18 +1,15 @@
 import fs from "node:fs";
 import path from "node:path";
-import { evaluateMigration, importerBaseline } from "../apply/evaluate.ts";
+import { LITHIFY_DIAG, diag, evaluateMigration, importerBaseline } from "../apply/evaluate.ts";
 import { DriftError, FileGuard, contentHash } from "../apply/guard.ts";
 import { importContext } from "../apply/signatures.ts";
 import { CheckService } from "../check/checker.ts";
+import type { DiagnosticInfo } from "../check/checker.ts";
 import { detectDevDependencies, installDevDependencies } from "../check/deps.ts";
 import type { InstallRunner } from "../check/deps.ts";
 import { ensureGitExclude } from "../check/gitExclude.ts";
 import { planRename } from "../check/renames.ts";
-import {
-  classifyTestResult,
-  detectTestCommand,
-  runTestCommand,
-} from "../check/testRunner.ts";
+import { classifyTestResult, detectTestCommand, runTestCommand } from "../check/testRunner.ts";
 import type { CommandRunner, TestRunResult } from "../check/testRunner.ts";
 import { setupTsconfig } from "../check/tsconfig.ts";
 import type { LithifyConfig } from "../config.ts";
@@ -22,33 +19,29 @@ import type { TeacherChannel } from "../providers/teacher.ts";
 import { parseTeacherBlocks, stripCodeFence } from "../providers/teacherResponse.ts";
 import type { CompleteResponse, ModelProvider } from "../providers/types.ts";
 import { studentSystemPrompt, studentUserPrompt } from "../prompts/student.ts";
+import { currentRecipe } from "../recipe/learn.ts";
 import { recordRuntimeChecks, runRecipeStep } from "../recipe/recipe.ts";
+import { repairFailedFiles, unusableReason } from "../repair/batchRepair.ts";
+import { createResolver } from "../scan/resolver.ts";
+import { analyzeSource } from "../scan/patterns.ts";
 import { scanRepo } from "../scan/scan.ts";
 import { branchName, commitAll, createBranch, currentBranch, dirtyPaths, headCommit, isGitRepo } from "./git.ts";
-import { appendAttempt, readPipelineState, writePipelineState } from "./state.ts";
+import { MIGRATED, appendAttempt, readPipelineState, saveCandidate, writePipelineState } from "./state.ts";
 import type { BatchRecord, BatchTestResult, FileRecord, PipelineState } from "./state.ts";
+import { PipelineError, PipelineStopped, STOPPED_EXIT_CODE } from "./errors.ts";
 
-/** Exit code: the run stopped cleanly (usage or cost limit) and can resume. */
-export const STOPPED_EXIT_CODE = 61;
-
-export class PipelineError extends Error {
-  override name = "PipelineError";
-}
-
-/** A clean, resumable stop: progress is saved, finished files are not redone. */
-export class PipelineStopped extends Error {
-  override name = "PipelineStopped";
-  constructor(message: string, readonly reason: "usage-limit" | "cost-limit" | "auth") {
-    super(message);
-  }
-}
+export { PipelineError, PipelineStopped, STOPPED_EXIT_CODE };
 
 export interface PipelineOptions {
   config: LithifyConfig;
   teacher: TeacherChannel;
   student: ModelProvider;
-  /** Migrate only the first N student files (dependency order). */
+  /** Migrate only the next N student files (dependency order). */
   limit?: number | undefined;
+  /** A finished run may continue with new files (`lithify run` again). */
+  continueRun?: boolean;
+  /** Repair failed files from earlier batches only — no student calls. */
+  repairOnly?: boolean;
   /** Install dev dependencies in the target (default true). */
   installDeps?: boolean;
   installRunner?: InstallRunner;
@@ -61,19 +54,27 @@ export interface PipelineOptions {
 
 export interface PipelineResult {
   state: PipelineState;
+  /** Student first-try passes. */
   passed: FileRecord[];
+  /** Teacher repairs that passed. */
+  repaired: FileRecord[];
+  /** Given up: original JS in place, reasons recorded. */
+  needsHuman: FileRecord[];
+  /** Still waiting for a repair round (e.g. stopped between steps). */
   failed: FileRecord[];
+  /** Not attempted yet. */
+  pending: FileRecord[];
 }
 
 /**
- * The full pipeline on a target repo (BRIEF.md §4–5): new branch
- * `lithify/<timestamp>`, TypeScript setup, the teacher recipe step, then the
- * student apply loop in dependency order — one commit per batch.
+ * The full pipeline on a target repo (BRIEF.md §4–6): branch
+ * `lithify/<timestamp>`, TypeScript setup, the teacher recipe step, then
+ * per batch: student attempts → teacher repairs (grouped, max 2 rounds) →
+ * whole-project check → tests → one commit.
  *
- * Every step saves progress to `.lithify/pipeline.json`; rerunning (via
- * `lithify resume`) continues where it stopped without repeating finished
- * files. A usage or cost limit stops cleanly (PipelineStopped). Files that
- * fail stay as the original JS and are listed for repairs (milestone 6).
+ * Every step saves progress to `.lithify/pipeline.json`; `lithify resume`
+ * continues where it stopped without repeating finished work. A finished
+ * run continues with new files on the same branch and recipe (`continueRun`).
  */
 export async function runPipeline(repoRoot: string, options: PipelineOptions): Promise<PipelineResult> {
   const absRoot = path.resolve(repoRoot);
@@ -85,60 +86,121 @@ export async function runPipeline(repoRoot: string, options: PipelineOptions): P
   if (!isGitRepo(absRoot)) throw new PipelineError(`${absRoot} is not a git working tree.`);
   ensureGitExclude(absRoot);
 
-  // ---- Start (clean repo, new branch) or resume ----
+  // ---- Start (clean repo, new branch), resume, or continue ----
   let state = readPipelineState(absRoot);
-  if (state !== undefined && state.done) {
-    throw new PipelineError(
-      `A previous Lithify run already finished on ${state.branch}. Delete .lithify/pipeline.json to start a new run.`,
-    );
-  }
   if (state === undefined) {
-    const dirty = dirtyPaths(absRoot);
-    if (dirty.length > 0) {
-      throw new PipelineError(
-        `Refusing to start: the repo has uncommitted changes. Commit or stash them first:\n` +
-          dirty.slice(0, 20).map((p) => `  ${p}`).join("\n"),
-      );
-    }
-    prepareFreshRecipeState(absRoot);
-    const baseBranch = currentBranch(absRoot);
-    const baseCommit = headCommit(absRoot);
-    const branch = branchName(now());
-    createBranch(absRoot, branch);
-    state = {
-      version: 1,
-      branch,
-      baseBranch,
-      baseCommit,
-      startedAt: now().toISOString(),
-      options: {
-        provider: config.provider,
-        teacherMode: config.teacherMode,
-        limit: options.limit ?? null,
-      },
-      recipeDone: false,
-      coveringTargets: {},
-      coveringNeedsHuman: {},
-      files: {},
-      done: false,
-    };
-    writePipelineState(absRoot, state);
-    progress(`Created branch ${branch} (from ${baseBranch} @ ${baseCommit.slice(0, 8)}).`);
+    if (options.repairOnly === true) throw new PipelineError("Nothing to repair: there is no Lithify run in this repo yet.");
+    state = startFresh(absRoot, options, now);
+    progress(`Created branch ${state.branch} (from ${state.baseBranch} @ ${state.baseCommit.slice(0, 8)}).`);
   } else {
-    const branch = currentBranch(absRoot);
-    if (branch !== state.branch) {
-      throw new PipelineError(`This run lives on branch ${state.branch}, but ${branch} is checked out. Run: git checkout ${state.branch}`);
-    }
-    const allowed = allowedDirty(absRoot, state);
-    const unexpected = dirtyPaths(absRoot).filter((p) => !allowed.has(p));
-    if (unexpected.length > 0) {
-      throw new PipelineError(
-        `Refusing to resume: files changed outside Lithify:\n${unexpected.map((p) => `  ${p}`).join("\n")}`,
+    checkResumable(absRoot, state);
+    if (state.done && options.repairOnly !== true) {
+      if (options.continueRun !== true) {
+        throw new PipelineError(
+          `The Lithify run on ${state.branch} is finished. Continue it with new files: lithify run <repo> [--limit N]`,
+        );
+      }
+      state.done = false;
+      delete state.finalProjectCheck;
+      delete state.finalTest;
+      state.options.limit = options.limit ?? null;
+      state.activeCommand = "run";
+      state.plan = state.plan ?? { batches: [], excludedByLimit: 0 };
+      writePipelineState(absRoot, state);
+      const added = extendPlan(absRoot, state, config, options.limit);
+      writePipelineState(absRoot, state);
+      progress(
+        added > 0
+          ? `Continuing on ${state.branch} with recipe v${currentRecipe(absRoot).version}: ${added} new file(s)` +
+              (state.plan.excludedByLimit > 0 ? `; ${state.plan.excludedByLimit} more left for later.` : ".")
+          : "No new files to migrate.",
       );
     }
     delete state.stopped;
   }
-  const save = (): void => writePipelineState(absRoot, state!);
+  const finalState = state;
+  const save = (): void => writePipelineState(absRoot, finalState);
+  finalState.activeCommand = options.repairOnly === true ? "repair-only" : "run";
+  finalState.options.provider = config.provider;
+  finalState.options.teacherMode = config.teacherMode;
+  save();
+
+  const checker = new CheckService(absRoot);
+  try {
+    if (options.repairOnly === true) {
+      await repairOnly(absRoot, finalState, options, checker, save, progress);
+    } else {
+      await fullRun(absRoot, finalState, options, checker, save, progress, runTests);
+    }
+  } catch (err) {
+    if (err instanceof PipelineStopped) {
+      finalState.stopped = err.message;
+      save();
+    }
+    throw err;
+  } finally {
+    checker.dispose();
+  }
+  return resultOf(finalState);
+}
+
+function startFresh(absRoot: string, options: PipelineOptions, now: () => Date): PipelineState {
+  const dirty = dirtyPaths(absRoot);
+  if (dirty.length > 0) {
+    throw new PipelineError(
+      `Refusing to start: the repo has uncommitted changes. Commit or stash them first:\n` +
+        dirty.slice(0, 20).map((p) => `  ${p}`).join("\n"),
+    );
+  }
+  prepareFreshRecipeState(absRoot);
+  const baseBranch = currentBranch(absRoot);
+  const baseCommit = headCommit(absRoot);
+  const branch = branchName(now());
+  createBranch(absRoot, branch);
+  const state: PipelineState = {
+    version: 1,
+    branch,
+    baseBranch,
+    baseCommit,
+    startedAt: now().toISOString(),
+    options: {
+      provider: options.config.provider,
+      teacherMode: options.config.teacherMode,
+      limit: options.limit ?? null,
+    },
+    activeCommand: "run",
+    recipeDone: false,
+    coveringTargets: {},
+    coveringNeedsHuman: {},
+    files: {},
+    done: false,
+  };
+  writePipelineState(absRoot, state);
+  return state;
+}
+
+function checkResumable(absRoot: string, state: PipelineState): void {
+  const branch = currentBranch(absRoot);
+  if (branch !== state.branch) {
+    throw new PipelineError(`This run lives on branch ${state.branch}, but ${branch} is checked out. Run: git checkout ${state.branch}`);
+  }
+  const allowed = allowedDirty(absRoot, state);
+  const unexpected = dirtyPaths(absRoot).filter((p) => !allowed.has(p));
+  if (unexpected.length > 0) {
+    throw new PipelineError(`Refusing to continue: files changed outside Lithify:\n${unexpected.map((p) => `  ${p}`).join("\n")}`);
+  }
+}
+
+async function fullRun(
+  absRoot: string,
+  state: PipelineState,
+  options: PipelineOptions,
+  checker: CheckService,
+  save: () => void,
+  progress: (m: string) => void,
+  runTests: boolean,
+): Promise<void> {
+  const { config } = options;
 
   // ---- 1. TypeScript setup (one commit) ----
   if (state.setupCommit === undefined) {
@@ -159,7 +221,7 @@ export async function runPipeline(repoRoot: string, options: PipelineOptions): P
     save();
   }
 
-  // ---- 2. Teacher recipe (one commit) ----
+  // ---- 2. Teacher recipe (once per run; never redone) ----
   if (!state.recipeDone) {
     const recipe = await runRecipeStep(absRoot, { teacher: options.teacher, config }); // may interrupt (handoff)
     for (const f of recipe.files) {
@@ -176,107 +238,155 @@ export async function runPipeline(repoRoot: string, options: PipelineOptions): P
 
   // ---- 3. Plan: dependency-ordered batches, optional --limit ----
   if (state.plan === undefined) {
-    const scan = scanRepo(absRoot, { migrateTests: config.migrateTests, exclude: config.exclude });
-    const skip = new Set([...Object.keys(state.coveringTargets), ...Object.keys(state.coveringNeedsHuman)]);
-    const importsOf = new Map(scan.files.map((f) => [f.path, f.imports]));
-    let remaining = options.limit ?? Number.POSITIVE_INFINITY;
-    let excluded = 0;
-    const batches: BatchRecord[] = [];
-    for (const batch of scan.batches) {
-      const files: string[] = [];
-      for (const from of batch.files) {
-        if (skip.has(from)) continue;
-        if (remaining <= 0) {
-          excluded += 1;
-          continue;
-        }
-        files.push(from);
-        remaining -= 1;
-      }
-      if (files.length === 0) continue;
-      const index = batches.length;
-      batches.push({ index, depth: batch.depth, files });
-      for (const from of files) {
-        const source = fs.readFileSync(path.join(absRoot, ...from.split("/")), "utf8");
-        const rename = planRename(from, source);
-        state.files[from] = {
-          from,
-          target: rename.ok ? rename.to : from,
-          batch: index,
-          status: "pending",
-          reasons: [],
-          imports: importsOf.get(from) ?? [],
-          attempts: 0,
-        };
-      }
-    }
-    state.plan = { batches, excludedByLimit: excluded };
+    state.plan = { batches: [], excludedByLimit: 0 };
+    const added = extendPlan(absRoot, state, config, options.limit);
     save();
     progress(
-      `Plan: ${Object.keys(state.files).length} file(s) in ${batches.length} batch(es)` +
-        (excluded > 0 ? `; ${excluded} more left for later (--limit).` : "."),
+      `Plan: ${added} file(s) in ${state.plan.batches.length} batch(es)` +
+        (state.plan.excludedByLimit > 0 ? `; ${state.plan.excludedByLimit} more left for later (--limit).` : "."),
     );
   }
 
-  // ---- 4. Student apply loop, batch by batch ----
-  const recipeText = fs.readFileSync(path.join(absRoot, ".lithify", "recipe.md"), "utf8");
-  const checker = new CheckService(absRoot);
-  try {
-    for (const batch of state.plan.batches) {
-      if (batch.committed !== undefined) continue;
-      const pending = batch.files.filter((f) => state!.files[f]!.status === "pending");
-      if (pending.length > 0) {
-        progress(`Batch ${batch.index + 1}/${state.plan.batches.length} (depth ${batch.depth}): ${pending.length} file(s).`);
-        await runPool(pending, config.concurrency, (from) =>
-          migrateFile(absRoot, state!, state!.files[from]!, recipeText, checker, options.student, save),
-        ).catch((err: unknown) => {
-          save();
-          throw err;
-        });
-      }
-
-      batch.projectCheck = projectCheckWithReverts(absRoot, state, batch, checker, save);
-      if (runTests && config.testEachBatch) {
-        batch.test = batchTest(absRoot, config, state.testBaseline ?? undefined, options.testRunner);
-        progress(`Tests after batch ${batch.index + 1}: ${batch.test.verdict} (${summarizeTest(batch.test)})`);
-      }
-      const passedCount = batch.files.filter((f) => state!.files[f]!.status === "passed").length;
-      batch.committed =
-        commitAll(
-          absRoot,
-          `lithify: batch ${batch.index + 1}/${state.plan.batches.length} (depth ${batch.depth}): ` +
-            `${passedCount} migrated, ${batch.files.length - passedCount} left as JS`,
-        ) ?? "none";
-      for (const from of batch.files) {
-        delete state.files[from]!.originalB64;
-        delete state.files[from]!.writtenHash;
-      }
-      save();
+  // ---- 4. Per batch: student → repair → project check → tests → commit ----
+  for (const batch of state.plan.batches) {
+    if (batch.committed !== undefined) continue;
+    const recipe = currentRecipe(absRoot); // later batches use the newest recipe
+    const pending = batch.files.filter((f) => state.files[f]!.status === "pending");
+    if (pending.length > 0) {
+      progress(`Batch ${batch.index + 1}/${state.plan.batches.length} (depth ${batch.depth}): ${pending.length} file(s), recipe v${recipe.version}.`);
+      await runPool(pending, config.concurrency, (from) =>
+        migrateFile(absRoot, state, state.files[from]!, recipe, checker, options.student, save),
+      ).catch((err: unknown) => {
+        save();
+        throw err;
+      });
     }
 
-    // ---- 5. Final whole-project check (the only basis for "every file passes") ----
-    const migrated = migratedTargets(state);
-    const final = checker.checkProject(migrated);
-    state.finalProjectCheck = {
-      ok: final.ok,
-      errorCount: final.diagnostics.length + final.escapeHatchCount,
-      filesWithErrors: [...new Set(final.diagnostics.map((d) => d.file))].sort(),
-    };
-    if (runTests && !config.testEachBatch) {
-      state.finalTest = batchTest(absRoot, config, state.testBaseline ?? undefined, options.testRunner);
+    projectCheckWithReverts(absRoot, state, batch.files, checker, save, "failed");
+    const failedHere = batch.files.filter((f) => state.files[f]!.status === "failed");
+    if (failedHere.length > 0) {
+      const repair = await repairFailedFiles({ absRoot, state, teacher: options.teacher, checker, config, save, progress }, failedHere);
+      progress(`Repairs: ${repair.repaired.length} repaired, ${repair.needsHuman.length} needs-human.`);
     }
-    state.done = true;
+    batch.projectCheck = projectCheckWithReverts(absRoot, state, batch.files, checker, save, "needs-human");
+
+    if (runTests && config.testEachBatch) {
+      batch.test = batchTest(absRoot, config, state.testBaseline ?? undefined, options.testRunner);
+      progress(`Tests after batch ${batch.index + 1}: ${batch.test.verdict} (${summarizeTest(batch.test)})`);
+    }
+    const counts = countStatuses(batch.files.map((f) => state.files[f]!));
+    batch.committed =
+      commitAll(
+        absRoot,
+        `lithify: batch ${batch.index + 1}/${state.plan.batches.length} (depth ${batch.depth}): ` +
+          `${counts.passed} first-try, ${counts.repaired} repaired, ${counts["needs-human"]} needs-human`,
+      ) ?? "none";
+    for (const from of batch.files) {
+      delete state.files[from]!.originalB64;
+      delete state.files[from]!.writtenHash;
+    }
     save();
-  } finally {
-    checker.dispose();
   }
 
-  const records = Object.values(state.files);
-  return {
-    state,
-    passed: records.filter((r) => r.status === "passed"),
-    failed: records.filter((r) => r.status !== "passed"),
+  // ---- 5. Final whole-project check (the only basis for "every file passes") ----
+  const final = checker.checkProject(migratedTargets(state));
+  state.finalProjectCheck = {
+    ok: final.ok,
+    errorCount: final.diagnostics.length + final.escapeHatchCount,
+    filesWithErrors: [...new Set(final.diagnostics.map((d) => d.file))].sort(),
   };
+  if (runTests && !config.testEachBatch) {
+    state.finalTest = batchTest(absRoot, config, state.testBaseline ?? undefined, options.testRunner);
+  }
+  state.done = true;
+  save();
+}
+
+/** --repair-only: repair every failed file from earlier batches, then one
+ *  commit. No student calls; pending files are left for `resume`. */
+async function repairOnly(
+  absRoot: string,
+  state: PipelineState,
+  options: PipelineOptions,
+  checker: CheckService,
+  save: () => void,
+  progress: (m: string) => void,
+): Promise<void> {
+  if (!state.recipeDone) throw new PipelineError("Nothing to repair yet: the recipe step has not finished. Use `lithify resume <repo>`.");
+  const failed = Object.values(state.files).filter((r) => r.status === "failed").map((r) => r.from);
+  const pending = Object.values(state.files).filter((r) => r.status === "pending").length;
+  if (failed.length === 0) {
+    progress(`No failed files to repair.${pending > 0 ? ` ${pending} file(s) are still pending a student attempt — continue with: lithify resume <repo>` : ""}`);
+    state.activeCommand = "run";
+    save();
+    return;
+  }
+  const summary = await repairFailedFiles({ absRoot, state, teacher: options.teacher, checker, config: options.config, save, progress }, failed);
+  projectCheckWithReverts(absRoot, state, failed, checker, save, "needs-human");
+  const repaired = failed.filter((f) => state.files[f]!.status === "repaired").length;
+  const needsHuman = failed.filter((f) => state.files[f]!.status === "needs-human").length;
+  const commit = commitAll(absRoot, `lithify: repairs: ${repaired} repaired, ${needsHuman} needs-human`);
+  if (commit !== undefined) (state.repairCommits ??= []).push(commit);
+  for (const from of failed) {
+    delete state.files[from]!.originalB64;
+    delete state.files[from]!.writtenHash;
+  }
+  const final = checker.checkProject(migratedTargets(state));
+  state.finalProjectCheck = {
+    ok: final.ok,
+    errorCount: final.diagnostics.length + final.escapeHatchCount,
+    filesWithErrors: [...new Set(final.diagnostics.map((d) => d.file))].sort(),
+  };
+  state.activeCommand = "run";
+  save();
+  progress(`Repair-only pass: ${summary.repaired.length} repaired, ${summary.needsHuman.length} needs-human.`);
+}
+
+/**
+ * Add new batches for files not yet in the run (dependency order), up to
+ * `limit`. Returns how many files were added. Already-attempted files —
+ * including failed and needs-human ones — are never re-planned.
+ */
+function extendPlan(absRoot: string, state: PipelineState, config: LithifyConfig, limit: number | undefined): number {
+  const plan = state.plan!;
+  const scan = scanRepo(absRoot, { migrateTests: config.migrateTests, exclude: config.exclude });
+  const skip = new Set([...Object.keys(state.coveringTargets), ...Object.keys(state.coveringNeedsHuman), ...Object.keys(state.files)]);
+  const importsOf = new Map(scan.files.map((f) => [f.path, f.imports]));
+  let remaining = limit ?? Number.POSITIVE_INFINITY;
+  let excluded = 0;
+  let added = 0;
+  for (const batch of scan.batches) {
+    const files: string[] = [];
+    for (const from of batch.files) {
+      if (skip.has(from)) continue;
+      if (remaining <= 0) {
+        excluded += 1;
+        continue;
+      }
+      files.push(from);
+      remaining -= 1;
+    }
+    if (files.length === 0) continue;
+    const index = plan.batches.length;
+    plan.batches.push({ index, depth: batch.depth, files });
+    for (const from of files) {
+      const source = fs.readFileSync(path.join(absRoot, ...from.split("/")), "utf8");
+      const rename = planRename(from, source);
+      state.files[from] = {
+        from,
+        target: rename.ok ? rename.to : from,
+        batch: index,
+        status: "pending",
+        reasons: [],
+        imports: importsOf.get(from) ?? [],
+        attempts: 0,
+        repairRounds: 0,
+      };
+      added += 1;
+    }
+  }
+  plan.excludedByLimit = excluded;
+  return added;
 }
 
 /** One student attempt for one file: prompt, call, the shared checks. */
@@ -284,7 +394,7 @@ async function migrateFile(
   absRoot: string,
   state: PipelineState,
   rec: FileRecord,
-  recipeText: string,
+  recipe: { text: string; version: number },
   checker: CheckService,
   student: ModelProvider,
   save: () => void,
@@ -306,13 +416,14 @@ async function migrateFile(
       latencyMs,
       result,
       reasons: rec.reasons,
+      recipeVersion: recipe.version,
     });
 
   if (!fs.existsSync(abs)) {
-    rec.status = "failed";
+    rec.status = "needs-human";
     rec.reasons = [`${rec.from} no longer exists`];
     rec.attempts = attempt;
-    log("failed", undefined, 0);
+    log("needs-human", undefined, 0);
     save();
     return;
   }
@@ -328,15 +439,14 @@ async function migrateFile(
     return;
   }
 
-  const imports = rec.imports.flatMap((imp) => {
-    const target = state.coveringTargets[imp] ?? (state.files[imp]?.status === "passed" ? state.files[imp]!.target : undefined);
-    if (target === undefined) return [];
-    const targetAbs = path.join(absRoot, ...target.split("/"));
-    if (!fs.existsSync(targetAbs)) return [];
-    return [{ path: target, context: importContext(target, fs.readFileSync(targetAbs, "utf8")) }];
-  });
   const system = studentSystemPrompt();
-  const user = studentUserPrompt({ recipe: recipeText, path: rec.from, source, target: rename.to, imports });
+  const user = studentUserPrompt({
+    recipe: recipe.text,
+    path: rec.from,
+    source,
+    target: rename.to,
+    imports: migratedImports(absRoot, rec.from, source),
+  });
 
   const started = Date.now();
   let response: CompleteResponse;
@@ -353,11 +463,23 @@ async function migrateFile(
     if (err instanceof UsageLimitError) throw new PipelineStopped(err.message, "usage-limit");
     if (err instanceof CostLimitError) throw new PipelineStopped(err.message, "cost-limit");
     if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
-      throw new PipelineStopped(`Authentication failed (${err.status}): ${err.message}`, "auth");
+      throw new PipelineStopped(`Authentication failed (${err.status}).`, "auth");
     }
+    // No usable output: the repair asks the teacher for the whole file.
+    const message = err instanceof Error ? err.message : String(err);
+    const truncated = err instanceof TruncatedResponseError;
     rec.status = "failed";
-    rec.reasons = [err instanceof TruncatedResponseError ? `truncated: ${err.message}` : `model error: ${err instanceof Error ? err.message : String(err)}`];
+    rec.target = rename.to;
     rec.attempts = attempt;
+    rec.reasons = [truncated ? `truncated: ${message}` : `model error: ${message}`];
+    rec.fail = {
+      diagnostics: [diag(rename.to, truncated ? LITHIFY_DIAG.truncated : LITHIFY_DIAG.modelError, rec.reasons[0]!)],
+      escapeHatches: [],
+      missingExports: [],
+      missingDeclarations: [],
+    };
+    rec.unusable = truncated ? "the student's reply was cut off" : "the student call failed";
+    delete rec.candidateFile;
     log("error", undefined, latencyMs);
     save();
     return;
@@ -365,26 +487,24 @@ async function migrateFile(
   const latencyMs = Date.now() - started;
 
   const blocks = parseTeacherBlocks(response.text);
-  const content = (blocks.files.find((f) => f.path === rename.to)?.content ?? `${stripCodeFence(response.text)}\n`);
+  const content = blocks.files.find((f) => f.path === rename.to)?.content ?? `${stripCodeFence(response.text)}\n`;
 
   // Synchronous from here: baseline, guarded write, checks, maybe restore.
   const guard = new FileGuard(absRoot, { [rec.from]: source }, {}, { [rec.from]: bytes });
   const baseline = importerBaseline(checker, rec.from);
   guard.verify([{ from: rec.from, target: rename.to }]); // DriftError: stop, nothing changed
   guard.write(rec.from, rename.to, content);
-  const evaluation = evaluateMigration({
-    checker,
-    absRoot,
-    from: rec.from,
-    target: rename.to,
-    originalText: source,
-    baseline,
-  });
+  const evaluation = evaluateMigration({ checker, absRoot, from: rec.from, target: rename.to, originalText: source, baseline });
   rec.target = rename.to;
   rec.attempts = attempt;
   if (evaluation.fail !== undefined) {
     guard.rollback([rec.from]); // stays as the original JS, byte for byte
     rec.status = "failed";
+    rec.fail = evaluation.fail;
+    rec.candidateFile = saveCandidate(absRoot, rename.to, content);
+    const unusable = unusableReason(evaluation.fail, content);
+    if (unusable !== undefined) rec.unusable = unusable;
+    else delete rec.unusable;
     rec.reasons = [
       ...evaluation.fail.diagnostics.slice(0, 8).map((d) => `${d.file}${d.line > 0 ? `:${d.line}` : ""} TS${d.code}: ${d.message}`),
       ...evaluation.fail.escapeHatches.map((h) => `escape hatch ${h.kind} at line ${h.line}: ${h.text}`),
@@ -393,6 +513,7 @@ async function migrateFile(
   } else {
     rec.status = "passed";
     rec.reasons = [];
+    rec.recipeVersion = recipe.version;
     rec.originalB64 = bytes;
     rec.writtenHash = contentHash(content);
     if (evaluation.runtime !== undefined) recordRuntimeChecks(path.join(absRoot, ".lithify"), [evaluation.runtime]);
@@ -401,24 +522,59 @@ async function migrateFile(
   save();
 }
 
+/** Already-migrated local imports of a file (resolved against the files on
+ *  disk now, so covering-set and earlier-batch targets are found). */
+function migratedImports(absRoot: string, from: string, source: string): Array<{ path: string; context: string }> {
+  const { specifiers } = analyzeSource(from, source);
+  const known = new Set(listSourceFiles(absRoot));
+  const resolver = createResolver(absRoot, known);
+  const out: Array<{ path: string; context: string }> = [];
+  for (const spec of specifiers) {
+    const resolved = resolver.resolve(from, spec);
+    if (resolved.kind !== "local" || !/\.(m|c)?tsx?$/.test(resolved.path)) continue;
+    if (out.some((o) => o.path === resolved.path)) continue;
+    out.push({ path: resolved.path, context: importContext(resolved.path, fs.readFileSync(path.join(absRoot, ...resolved.path.split("/")), "utf8")) });
+  }
+  return out;
+}
+
+function listSourceFiles(absRoot: string): string[] {
+  const out: string[] = [];
+  const skip = new Set(["node_modules", ".git", ".lithify", "dist", "build", "coverage"]);
+  const walk = (dir: string, rel: string): void => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isSymbolicLink()) continue;
+      const childRel = rel === "" ? entry.name : `${rel}/${entry.name}`;
+      if (entry.isDirectory()) {
+        if (!skip.has(entry.name)) walk(path.join(dir, entry.name), childRel);
+      } else if (/\.(m|c)?[jt]sx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+        out.push(childRel);
+      }
+    }
+  };
+  walk(absRoot, "");
+  return out;
+}
+
 /**
- * Whole-project check after a batch. A file of THIS batch with errors in its
- * own file (not passed per file, but broken in the whole program) is
- * reverted to its original and marked failed; repeat until stable.
+ * Whole-project check. A migrated file (of `files`) with errors in ITS OWN
+ * file is reverted to its original: before repairs it becomes "failed" (so
+ * the teacher can repair it); after repairs it becomes "needs-human".
  */
 function projectCheckWithReverts(
   absRoot: string,
   state: PipelineState,
-  batch: BatchRecord,
+  files: readonly string[],
   checker: CheckService,
   save: () => void,
+  revertTo: "failed" | "needs-human",
 ): { ok: boolean; errorCount: number; filesWithErrors: string[] } {
   for (;;) {
     const result = checker.checkProject(migratedTargets(state));
     const withErrors = new Set(result.diagnostics.map((d) => d.file));
-    const offenders = batch.files
+    const offenders = files
       .map((f) => state.files[f]!)
-      .filter((r) => r.status === "passed" && withErrors.has(r.target));
+      .filter((r) => MIGRATED.has(r.status) && withErrors.has(r.target));
     if (offenders.length === 0) {
       return {
         ok: result.ok,
@@ -427,6 +583,8 @@ function projectCheckWithReverts(
       };
     }
     for (const rec of offenders) {
+      const targetAbs = path.join(absRoot, ...rec.target.split("/"));
+      const content = fs.existsSync(targetAbs) ? fs.readFileSync(targetAbs, "utf8") : undefined;
       const original = Buffer.from(rec.originalB64 ?? "", "base64").toString("utf8");
       const guard = new FileGuard(
         absRoot,
@@ -435,9 +593,18 @@ function projectCheckWithReverts(
         rec.originalB64 !== undefined ? { [rec.from]: rec.originalB64 } : {},
       );
       guard.rollback([rec.from]);
-      const first = result.diagnostics.find((d) => d.file === rec.target);
-      rec.status = "failed";
-      rec.reasons = [`project check: ${first !== undefined ? `${first.file}:${first.line} TS${first.code}: ${first.message}` : "errors in the whole-program check"}`];
+      const own: DiagnosticInfo[] = result.diagnostics.filter((d) => d.file === rec.target);
+      const reason = own[0] !== undefined ? `project check: ${own[0].file}:${own[0].line} TS${own[0].code}: ${own[0].message}` : "project check failed";
+      rec.status = revertTo;
+      rec.reasons = [reason];
+      rec.fail = {
+        diagnostics: own.length > 0 ? own : [diag(rec.target, LITHIFY_DIAG.projectCheck, reason)],
+        escapeHatches: [],
+        missingExports: [],
+        missingDeclarations: [],
+      };
+      if (content !== undefined) rec.candidateFile = saveCandidate(absRoot, rec.target, content);
+      delete rec.unusable;
       delete rec.originalB64;
       delete rec.writtenHash;
     }
@@ -448,8 +615,26 @@ function projectCheckWithReverts(
 function migratedTargets(state: PipelineState): string[] {
   return [
     ...Object.values(state.coveringTargets),
-    ...Object.values(state.files).filter((r) => r.status === "passed").map((r) => r.target),
+    ...Object.values(state.files).filter((r) => MIGRATED.has(r.status)).map((r) => r.target),
   ];
+}
+
+function countStatuses(records: readonly FileRecord[]): Record<FileRecord["status"], number> {
+  const counts = { pending: 0, passed: 0, failed: 0, repaired: 0, "needs-human": 0 };
+  for (const r of records) counts[r.status] += 1;
+  return counts;
+}
+
+function resultOf(state: PipelineState): PipelineResult {
+  const records = Object.values(state.files);
+  return {
+    state,
+    passed: records.filter((r) => r.status === "passed"),
+    repaired: records.filter((r) => r.status === "repaired"),
+    needsHuman: records.filter((r) => r.status === "needs-human"),
+    failed: records.filter((r) => r.status === "failed"),
+    pending: records.filter((r) => r.status === "pending"),
+  };
 }
 
 /** Run up to `limit` tasks at once; a failing task stops new starts, waits
@@ -477,11 +662,7 @@ function testCommandFor(absRoot: string, config: LithifyConfig): { command: stri
   return command === undefined ? undefined : { command, adapt: true };
 }
 
-function baselineTest(
-  absRoot: string,
-  config: LithifyConfig,
-  runner: CommandRunner | undefined,
-): TestRunResult | null {
+function baselineTest(absRoot: string, config: LithifyConfig, runner: CommandRunner | undefined): TestRunResult | null {
   const test = testCommandFor(absRoot, config);
   if (test === undefined) return null;
   // Baseline: the configured command, or the repo's script exactly as written.
@@ -509,7 +690,7 @@ function batchTest(
   };
 }
 
-function summarizeTest(run: { ok: boolean; exitCode: number | null; passed: number | null; failed: number | null }): string {
+export function summarizeTest(run: { ok: boolean; exitCode: number | null; passed: number | null; failed: number | null }): string {
   return `exit ${run.exitCode ?? "?"}, ${run.passed ?? "?"} passing, ${run.failed ?? "?"} failing`;
 }
 

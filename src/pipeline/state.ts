@@ -1,11 +1,27 @@
 import fs from "node:fs";
 import path from "node:path";
+import { withParsedCounts } from "../check/testRunner.ts";
 import type { TestRunResult, TestVerdict } from "../check/testRunner.ts";
+import type { FailInfo } from "../providers/handoff.ts";
 
 export const PIPELINE_FILE = path.join(".lithify", "pipeline.json");
 export const ATTEMPTS_FILE = path.join(".lithify", "attempts.jsonl");
+/** The latest failed version of each file (student or repair), for repairs. */
+export const CANDIDATES_DIR = path.join(".lithify", "candidates");
 
-export type FileStatus = "pending" | "passed" | "failed" | "needs-human";
+/**
+ * - pending: not attempted yet
+ * - passed: the student's FIRST attempt passed every check
+ * - failed: the student's attempt failed; waiting for a teacher repair
+ * - repaired: a teacher repair passed every check
+ * - needs-human: repairs ran out (or the file cannot be migrated); the
+ *   original JS is in place
+ * The three outcomes are kept apart so a report can never mix them up.
+ */
+export type FileStatus = "pending" | "passed" | "failed" | "repaired" | "needs-human";
+
+/** Files whose migrated .ts is in the tree. */
+export const MIGRATED: ReadonlySet<FileStatus> = new Set(["passed", "repaired"]);
 
 export interface FileRecord {
   from: string;
@@ -13,11 +29,26 @@ export interface FileRecord {
   /** Index into plan.batches. */
   batch: number;
   status: FileStatus;
-  /** Why it failed (for milestone 6 repairs). */
+  /** Why it failed / needs a human. */
   reasons: string[];
-  /** Local imports (from-paths), for migrated-import signatures. */
+  /** Local imports (from-paths) known when planned. */
   imports: string[];
+  /** Student attempts. */
   attempts: number;
+  /** Teacher repair rounds used (max 2). */
+  repairRounds?: number;
+  /** Why the student's attempt failed, kept for the needs-human report. */
+  initialReasons?: string[];
+  /** Latest failure details, for the next repair request. */
+  fail?: FailInfo;
+  /** Path (repo-relative, under .lithify/candidates/) of the latest failed
+   *  version; absent when there is no usable student output. */
+  candidateFile?: string;
+  /** Why the latest failed version can't be edited (repair asks for the
+   *  whole file instead). */
+  unusable?: string;
+  /** Recipe version in force when the file passed (first try or repair). */
+  recipeVersion?: number;
   /** Kept until the batch is committed, for project-check reverts. */
   originalB64?: string;
   writtenHash?: string;
@@ -53,6 +84,8 @@ export interface PipelineState {
     teacherMode: string;
     limit: number | null;
   };
+  /** What `lithify resume` continues: the full run, or a --repair-only pass. */
+  activeCommand?: "run" | "repair-only";
   setupCommit?: string;
   testBaseline?: TestRunResult | null;
   recipeDone: boolean;
@@ -63,16 +96,37 @@ export interface PipelineState {
   coveringNeedsHuman: Record<string, string>;
   plan?: { batches: BatchRecord[]; excludedByLimit: number };
   files: Record<string, FileRecord>;
+  /** Commits made by --repair-only passes. */
+  repairCommits?: string[];
   finalProjectCheck?: { ok: boolean; errorCount: number; filesWithErrors: string[] };
   finalTest?: BatchTestResult;
   stopped?: string;
   done: boolean;
 }
 
+/**
+ * Load the pipeline state, upgrading files written by older Lithify
+ * versions (milestone 5): defaults for new fields, and test counts parsed
+ * from the saved output when they were recorded as unknown.
+ */
 export function readPipelineState(repoRoot: string): PipelineState | undefined {
   const file = path.join(repoRoot, PIPELINE_FILE);
   if (!fs.existsSync(file)) return undefined;
-  return JSON.parse(fs.readFileSync(file, "utf8")) as PipelineState;
+  return upgradePipelineState(JSON.parse(fs.readFileSync(file, "utf8")) as PipelineState);
+}
+
+export function upgradePipelineState(state: PipelineState): PipelineState {
+  if (state.testBaseline !== undefined && state.testBaseline !== null) {
+    state.testBaseline = withParsedCounts(state.testBaseline);
+  }
+  state.activeCommand ??= "run";
+  for (const rec of Object.values(state.files ?? {})) {
+    rec.reasons ??= [];
+    rec.imports ??= [];
+    rec.attempts ??= 0;
+    rec.repairRounds ??= 0;
+  }
+  return state;
 }
 
 export function writePipelineState(repoRoot: string, state: PipelineState): void {
@@ -84,20 +138,43 @@ export function writePipelineState(repoRoot: string, state: PipelineState): void
   fs.renameSync(tmp, file);
 }
 
+/** Save a failed version for the next repair; returns its repo-relative path. */
+export function saveCandidate(repoRoot: string, target: string, content: string): string {
+  const rel = path.join(CANDIDATES_DIR, target.replace(/[\\/]/g, "__")).split(path.sep).join("/");
+  const abs = path.join(repoRoot, ...rel.split("/"));
+  fs.mkdirSync(path.dirname(abs), { recursive: true });
+  fs.writeFileSync(abs, content, "utf8");
+  return rel;
+}
+
+export function readCandidate(repoRoot: string, rel: string | undefined): string | undefined {
+  if (rel === undefined) return undefined;
+  const abs = path.join(repoRoot, ...rel.split("/"));
+  return fs.existsSync(abs) ? fs.readFileSync(abs, "utf8") : undefined;
+}
+
 export interface AttemptRecord {
   timestamp: string;
   file: string;
   target: string;
   batch: number;
   attempt: number;
-  role: "student";
+  role: "student" | "teacher";
   model: string | null;
   modelClass: "open" | "closed" | null;
   costUsd: number | null;
   costSource: string | null;
   latencyMs: number;
-  result: "passed" | "failed" | "error" | "needs-human";
+  result: "passed" | "failed" | "error" | "needs-human" | "repaired";
   reasons: string[];
+  /** Recipe version in force for this attempt (absent in milestone 5 logs). */
+  recipeVersion?: number | null;
+  /** Teacher repairs: round (1-2), mode, and the grouped request it was in. */
+  round?: number;
+  mode?: "edit" | "whole-file";
+  /** Number of files sharing the grouped request (and its costUsd). */
+  groupSize?: number;
+  requestId?: string;
 }
 
 export function appendAttempt(repoRoot: string, record: AttemptRecord): void {

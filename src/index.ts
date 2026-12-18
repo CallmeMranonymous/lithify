@@ -27,15 +27,19 @@ export {
   createNexusProvider,
   estimateTokens,
   formatCostUsd,
+  formatLocalTime,
   fromAnthropicUsage,
   fromOpenAIUsage,
   getProvider,
   HttpError,
+  parseUsageLimit,
   postJson,
   readCalls,
   redact,
   resolveCost,
+  USAGE_LIMIT_CODE,
   UsageLimitError,
+  usageLimitMessage,
 } from "./providers/index.ts";
 export type {
   AnthropicUsage,
@@ -53,7 +57,7 @@ export {
   runPipeline,
 } from "./pipeline/run.ts";
 export type { PipelineOptions, PipelineResult } from "./pipeline/run.ts";
-export { readAttempts, readPipelineState } from "./pipeline/state.ts";
+export { readAttempts, readCandidate, readPipelineState, saveCandidate, upgradePipelineState } from "./pipeline/state.ts";
 export type {
   AttemptRecord,
   BatchRecord,
@@ -151,6 +155,8 @@ export {
   detectReactMajor,
   installDevDependencies,
   lithifyTypescriptVersion,
+  npmInvocation,
+  quoteForCmd,
   typescriptSpec,
   typesReactDomSpec,
   typesReactSpec,
@@ -165,6 +171,8 @@ export {
   readTestBaseline,
   recordTestBaseline,
   runTestCommand,
+  stripAnsi,
+  withParsedCounts,
 } from "./check/testRunner.ts";
 export type {
   CommandRunner,
@@ -205,10 +213,20 @@ export {
 } from "./providers/handoff.ts";
 export type { HandoffTeacherOptions, PendingRequest, RunState } from "./providers/handoff.ts";
 export {
+  parseRuleProposals,
   parseTeacherBlocks,
   parseTeacherResponse,
   stripCodeFence,
 } from "./providers/teacherResponse.ts";
+export { readPendingRequest } from "./providers/handoff.ts";
+export {
+  currentRecipe,
+  learnRules,
+  readRuleDecisions,
+} from "./recipe/learn.ts";
+export type { RuleDecision, RuleOutcome, RuleProposal } from "./recipe/learn.ts";
+export { MAX_REPAIR_ROUNDS, repairFailedFiles, unusableReason } from "./repair/batchRepair.ts";
+export type { RepairContext, RepairSummary } from "./repair/batchRepair.ts";
 export type {
   ParsedTeacherResponse,
   ParseTeacherResponseResult,

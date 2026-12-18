@@ -24,10 +24,134 @@ export class HttpError extends Error {
   }
 }
 
-/** The provider's usage limit is exhausted (e.g. Fireworks Pro included
- *  usage): stop the run cleanly, never retry. */
+/** The provider's usage limit is exhausted (e.g. Nexus included usage,
+ *  error code "usage_limit_reached"): stop the run cleanly, never retry.
+ *  The message is one short line with the reset time in local time. */
 export class UsageLimitError extends Error {
   override name = "UsageLimitError";
+  constructor(message: string, readonly resetAt?: Date) {
+    super(message);
+  }
+}
+
+/** The Nexus error code for an exhausted usage window. */
+export const USAGE_LIMIT_CODE = "usage_limit_reached";
+
+/** Reset time in the machine's local time zone, e.g. "Dec 18, 2026, 9:00 PM". */
+export function formatLocalTime(date: Date): string {
+  return date.toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
+}
+
+/**
+ * Recognise a usage-limit response: error code "usage_limit_reached"
+ * anywhere it is usually put (`error.code`, `code`, `error.type`, `type`),
+ * HTTP 402, or a 429 whose body clearly describes an included-usage limit.
+ * Returns the reset time when the body or headers carry one.
+ */
+export function parseUsageLimit(
+  status: number,
+  body: string,
+  headers: Record<string, string>,
+  now: Date = new Date(),
+): { resetAt: Date | undefined } | undefined {
+  const json = safeParse(body);
+  const err = isRecord(json?.["error"]) ? (json!["error"] as Record<string, unknown>) : undefined;
+  const codes = [err?.["code"], json?.["code"], err?.["type"], json?.["type"]].filter((c) => typeof c === "string");
+  const byCode = codes.includes(USAGE_LIMIT_CODE);
+  const byStatus = status === 402;
+  const byText = status === 429 && /usage[_ ]limit|included usage|turns? (are )?paused/i.test(body);
+  if (!byCode && !byStatus && !byText) return undefined;
+  return { resetAt: findResetTime([err, json], headers, now) };
+}
+
+const RESET_KEYS = ["reset_at", "resets_at", "resetAt", "resetsAt", "reset_time", "resetTime", "reset", "window_reset_at"];
+const RESET_DURATION_KEYS = [
+  "retry_after",
+  "retryAfter",
+  "resets_in_seconds",
+  "resetsInSeconds",
+  "reset_in_seconds",
+  "resetInSeconds",
+  "retry_after_seconds",
+];
+
+function findResetTime(
+  sources: ReadonlyArray<Record<string, unknown> | undefined>,
+  headers: Record<string, string>,
+  now: Date,
+): Date | undefined {
+  for (const source of sources) {
+    if (source === undefined) continue;
+    const found = resetInRecord(source, now, 0);
+    if (found !== undefined) return found;
+  }
+  for (const header of ["x-ratelimit-reset", "ratelimit-reset", "x-usage-reset"]) {
+    const date = toDate(headers[header], now);
+    if (date !== undefined) return date;
+  }
+  const retryAfter = headers["retry-after"];
+  if (retryAfter !== undefined) {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds) && retryAfter.trim() !== "") return new Date(now.getTime() + seconds * 1000);
+    const date = Date.parse(retryAfter);
+    if (!Number.isNaN(date)) return new Date(date);
+  }
+  return undefined;
+}
+
+/** Look for a reset time in this object or up to 3 levels of nested objects. */
+function resetInRecord(record: Record<string, unknown>, now: Date, depth: number): Date | undefined {
+  for (const key of RESET_KEYS) {
+    const date = toDate(record[key], now);
+    if (date !== undefined) return date;
+  }
+  for (const key of RESET_DURATION_KEYS) {
+    const seconds = record[key];
+    if (typeof seconds === "number" && Number.isFinite(seconds)) {
+      return new Date(now.getTime() + seconds * 1000);
+    }
+  }
+  if (depth >= 3) return undefined;
+  for (const value of Object.values(record)) {
+    if (isRecord(value)) {
+      const date = resetInRecord(value, now, depth + 1);
+      if (date !== undefined) return date;
+    }
+  }
+  return undefined;
+}
+
+/** ISO strings, epoch seconds or epoch milliseconds. */
+function toDate(value: unknown, now: Date): Date | undefined {
+  if (typeof value === "number" && Number.isFinite(value)) {
+    // Epoch seconds (< 1e11) or epoch milliseconds.
+    return new Date(value < 1e11 ? value * 1000 : value);
+  }
+  if (typeof value === "string" && value.trim() !== "") {
+    if (/^\d+(\.\d+)?$/.test(value.trim())) return toDate(Number(value), now);
+    const parsed = Date.parse(value);
+    return Number.isNaN(parsed) ? undefined : new Date(parsed);
+  }
+  return undefined;
+}
+
+export function usageLimitMessage(resetAt: Date | undefined): string {
+  return resetAt !== undefined
+    ? `Nexus usage limit reached; resets at ${formatLocalTime(resetAt)}.`
+    : "Nexus usage limit reached; reset time not given.";
+}
+
+function safeParse(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return isRecord(parsed) ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 /** The configured cost ceiling (config.maxCostUsd) has been reached. */
@@ -92,13 +216,10 @@ export async function postJson(
     if (response.status >= 200 && response.status < 300) return response;
 
     const bodyText = response.text;
-    if (isUsageLimitResponse(response.status, bodyText)) {
-      throw new UsageLimitError(
-        redact(
-          `Provider usage limit reached (${response.status}); stopping cleanly instead of retrying. ${summarizeBody(bodyText)}`,
-          secrets,
-        ),
-      );
+    const usageLimit = parseUsageLimit(response.status, bodyText, response.headers);
+    if (usageLimit !== undefined) {
+      // One short line, never the raw JSON body.
+      throw new UsageLimitError(usageLimitMessage(usageLimit.resetAt), usageLimit.resetAt);
     }
     if (response.status === 429 || response.status >= 500) {
       lastError = new HttpError(
@@ -120,14 +241,6 @@ export async function postJson(
     );
   }
   throw lastError ?? new Error("HTTP request failed");
-}
-
-/** 402, or a 429 whose body says the included-usage quota (not a plain
- *  rate limit) ran out. */
-function isUsageLimitResponse(status: number, body: string): boolean {
-  if (status === 402) return true;
-  if (status !== 429) return false;
-  return /usage limit|included usage|quota|billing|turns? (are )?paused/i.test(body);
 }
 
 function backoffDelayMs(

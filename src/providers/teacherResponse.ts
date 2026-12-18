@@ -74,7 +74,19 @@ export function parseTeacherResponse(text: string): ParseTeacherResponseResult {
 }
 
 const FILE_BLOCK_RE = /<lithify-file path="([^"]+)">\r?\n?([\s\S]*?)\r?\n?<\/lithify-file>/g;
-const RULE_BLOCK_RE = /<lithify-recipe-rule>\r?\n?([\s\S]*?)\r?\n?<\/lithify-recipe-rule>/g;
+const RULE_BLOCK_RE = /<lithify-recipe-rule(?:\s+file="([^"]*)")?\s*>\r?\n?([\s\S]*?)\r?\n?<\/lithify-recipe-rule>/g;
+
+/** Rule blocks with the file that taught them, when named. */
+export function parseRuleProposals(body: string): Array<{ rule: string; file?: string }> {
+  const out: Array<{ rule: string; file?: string }> = [];
+  for (const match of body.matchAll(RULE_BLOCK_RE)) {
+    const rule = (match[2] ?? "").trim();
+    if (rule === "") continue;
+    const file = match[1]?.trim();
+    out.push(file !== undefined && file !== "" ? { rule, file } : { rule });
+  }
+  return out;
+}
 
 /** Parse `<lithify-file path="…">`, `<lithify-edit path="…">` and
  *  `<lithify-recipe-rule>` blocks from a teacher reply body. Code fences
@@ -91,11 +103,7 @@ export function parseTeacherBlocks(body: string): {
       files.push({ path: match[1], content: content.endsWith("\n") ? content : content + "\n" });
     }
   }
-  const rules: string[] = [];
-  for (const match of body.matchAll(RULE_BLOCK_RE)) {
-    const rule = (match[1] ?? "").trim();
-    if (rule !== "") rules.push(rule);
-  }
+  const rules = parseRuleProposals(body).map((p) => p.rule);
   return { files, edits: parseEdits(body), rules };
 }
 

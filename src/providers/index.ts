@@ -75,10 +75,14 @@ export type { CostSource, RemoteCallResult, RemoteContext } from "./remote.ts";
 export {
   CostLimitError,
   CreditError,
+  formatLocalTime,
   HttpError,
-  UsageLimitError,
+  parseUsageLimit,
   postJson,
   redact,
+  USAGE_LIMIT_CODE,
+  UsageLimitError,
+  usageLimitMessage,
 } from "./http.ts";
 export type { FetchLike, HttpOptions, HttpResponse } from "./http.ts";
 export { CostTracker } from "./tracker.ts";

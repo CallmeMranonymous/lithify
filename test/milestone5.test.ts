@@ -536,8 +536,8 @@ describe("student apply loop (mock models, git fixture)", () => {
     expect(log).toEqual([
       "lithify: TypeScript setup",
       "lithify: recipe covering set (2 file(s) migrated by the teacher)",
-      "lithify: batch 1/2 (depth 0): 2 migrated, 1 left as JS",
-      "lithify: batch 2/2 (depth 1): 1 migrated, 0 left as JS",
+      "lithify: batch 1/2 (depth 0): 2 first-try, 0 repaired, 1 needs-human",
+      "lithify: batch 2/2 (depth 1): 1 first-try, 0 repaired, 0 needs-human",
     ]);
     expect(git(repo, ["status", "--porcelain"]).trim()).toBe("");
 
@@ -554,9 +554,12 @@ describe("student apply loop (mock models, git fixture)", () => {
     const cycleReq = s.requests.find((r) => r.files?.[0] === "src/lib/cycle-b.ts")!;
     expect(cycleReq.messages[0]!.content).not.toContain("<migrated-import");
 
-    // 3/6. math.ts failed the runtime check → stays the original JS, byte for byte.
-    expect(result.failed.map((r) => r.from)).toEqual(["src/lib/math.js"]);
-    expect(result.failed[0]!.reasons[0]).toContain("Runtime behaviour changed");
+    // 3/6. math.ts failed the runtime check; two teacher repair rounds did not
+    // fix it → needs-human, original JS restored byte for byte.
+    expect(result.failed).toEqual([]);
+    expect(result.needsHuman.map((r) => r.from)).toEqual(["src/lib/math.js"]);
+    expect(result.needsHuman[0]!.reasons[0]).toContain("repairs exhausted after 2 rounds");
+    expect(result.needsHuman[0]!.reasons[0]).toContain("Runtime behaviour changed");
     expect(exists(repo, "src/lib/math.ts")).toBe(false);
     expect(fs.readFileSync(path.join(repo, "src/lib/math.js")).equals(mathJsBytes)).toBe(true);
     expect(result.passed.map((r) => r.from).sort()).toEqual(["src/lib/cycle-a.js", "src/lib/cycle-b.js", "src/lib/stats.js"]);
@@ -564,8 +567,9 @@ describe("student apply loop (mock models, git fixture)", () => {
 
     // 7. Every attempt: model, class, cost, latency, result.
     const attempts = readAttempts(repo);
-    expect(attempts).toHaveLength(4);
-    for (const a of attempts) {
+    const studentAttempts = attempts.filter((a) => a.role === "student");
+    expect(studentAttempts).toHaveLength(4);
+    for (const a of studentAttempts) {
       expect(a).toMatchObject({
         role: "student",
         model: "deepseek-v4p1-flash-1214-ultrafast",
@@ -573,11 +577,16 @@ describe("student apply loop (mock models, git fixture)", () => {
         costUsd: 0.0001,
         costSource: "api",
         attempt: 1,
+        recipeVersion: 1,
       });
       expect(typeof a.latencyMs).toBe("number");
     }
-    expect(attempts.find((a) => a.file === "src/lib/math.js")!.result).toBe("failed");
-    expect(attempts.filter((a) => a.result === "passed")).toHaveLength(3);
+    expect(studentAttempts.find((a) => a.file === "src/lib/math.js")!.result).toBe("failed");
+    expect(studentAttempts.filter((a) => a.result === "passed")).toHaveLength(3);
+    const teacherAttempts = attempts.filter((a) => a.role === "teacher");
+    expect(teacherAttempts).toHaveLength(2);
+    expect(teacherAttempts.map((a) => a.result)).toEqual(["failed", "needs-human"]);
+    expect(teacherAttempts.every((a) => a.recipeVersion === 1 && a.groupSize === 1)).toBe(true);
 
     // Whole-project check over every migrated file.
     expect(state.finalProjectCheck).toEqual({ ok: true, errorCount: 0, filesWithErrors: [] });
@@ -606,13 +615,13 @@ describe("student apply loop (mock models, git fixture)", () => {
     });
     await runPipeline(repo, { ...pipelineOptions(s), config: config({ concurrency: 2 }) });
     expect(maxInFlight).toBe(2); // batch 1 has 3 files
-  });
+  }, 30_000);
 
   it("3: student output goes through integrity checks too (dropped exports fail)", async () => {
     const repo = gitRepo();
     const s = student({ ...GOOD_STUDENT, "src/lib/math.ts": "export function clamp(value: number, min: number, max: number): number {\n  if (value < min) return min;\n  if (value > max) return max;\n  return value;\n}\n" });
     const result = await runPipeline(repo, pipelineOptions(s));
-    const math = result.failed.find((r) => r.from === "src/lib/math.js")!;
+    const math = result.needsHuman.find((r) => r.from === "src/lib/math.js")!;
     expect(math.reasons[0]).toContain("Missing compared with the original: exports average, sum");
   });
 
@@ -688,12 +697,15 @@ describe("CLI: lithify run --teacher handoff --limit, then resume", () => {
     expect(stdout).toContain("Created branch lithify/");
 
     const writeResponse = (body: string) => {
-      const runState = JSON.parse(read(repo, ".lithify/run-state.json")) as {
-        pending: { requestId: string; inputHash: string; responseFile: string };
-      };
+      const pendingFile = path.join(repo, ".lithify", "teacher", "pending.json");
+      const pending = (
+        fs.existsSync(pendingFile)
+          ? JSON.parse(fs.readFileSync(pendingFile, "utf8"))
+          : (JSON.parse(read(repo, ".lithify/run-state.json")) as { pending: unknown }).pending
+      ) as { requestId: string; inputHash: string; responseFile: string };
       fs.writeFileSync(
-        path.join(repo, ...runState.pending.responseFile.split("/")),
-        `<!-- lithify-teacher-response\nid: ${runState.pending.requestId}\ninputHash: ${runState.pending.inputHash}\nmodel: claude-opus-5-5\n-->\n${body}\n`,
+        path.join(repo, ...pending.responseFile.split("/")),
+        `<!-- lithify-teacher-response\nid: ${pending.requestId}\ninputHash: ${pending.inputHash}\nmodel: claude-opus-5-5\n-->\n${body}\n`,
       );
     };
     writeResponse([fileBlock("src/lib/format.ts", FORMAT_TS), fileBlock("src/lib/storage.ts", STORAGE_TS)].join("\n"));
@@ -705,11 +717,17 @@ describe("CLI: lithify run --teacher handoff --limit, then resume", () => {
 
     writeResponse(RECIPE_TEXT);
     stdout = "";
+    // Student (default mock) produces no usable code → one grouped teacher
+    // repair request for both failed files in the batch.
+    expect(await main(["resume", repo])).toBe(60);
+    const pending = JSON.parse(read(repo, ".lithify/teacher/pending.json")) as { kind: string };
+    expect(pending.kind).toBe("batch-repair");
+
+    writeResponse([fileBlock("src/lib/cycle-a.ts", CYCLE_A_TS), fileBlock("src/lib/cycle-b.ts", CYCLE_B_TS)].join("\n"));
+    stdout = "";
     expect(await main(["resume", repo])).toBe(0);
     expect(stdout).toContain("teacher (covering set): 2 migrated");
-    expect(stdout).toContain("student: 0 migrated, 2 left as JS; 2 not attempted (--limit)");
-    expect(stdout).toContain("Left as JS for repair (milestone 6):");
-    expect(stdout).toContain("src/lib/cycle-a.js [failed]");
+    expect(stdout).toContain("student: 0 first-try, 2 repaired, 0 needs-human; 2 not attempted (--limit)");
     expect(git(repo, ["status", "--porcelain"]).trim()).toBe("");
   });
 
