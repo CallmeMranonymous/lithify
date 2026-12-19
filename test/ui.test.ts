@@ -127,7 +127,18 @@ function makeRun(): string {
   write(repo, ".lithify/recipe.v1.md", RECIPE_V1);
   write(repo, ".lithify/recipe.v2.md", RECIPE_V2);
   write(repo, ".lithify/recipe.md", RECIPE_V2);
-  write(repo, ".lithify/teacher/request-001.md", "# request 001");
+  write(
+    repo,
+    ".lithify/teacher/request-001.md",
+    [
+      "# request 001",
+      '<runtime-diff file="src/c.ts">',
+      "- export const c = 1;",
+      "+ export const c = 2;",
+      "</runtime-diff>",
+      "",
+    ].join("\n"),
+  );
   write(
     repo,
     ".lithify/recipe-rules.json",
@@ -191,6 +202,15 @@ describe("replay data", () => {
     expect(data.files["src/b.js"]!.diffStats.added).toBeGreaterThan(0);
     expect(data.recipe.text).toContain("Type every parameter");
     expect(data.recipe.rules[0]!.rule).toBe("Never cast to any.");
+    // The runtime diff of a behaviour-changing student attempt, from the saved
+    // teacher request, is attached to the file in the local replay.
+    expect(data.files["src/c.js"]!.behaviourChanged).toBe(true);
+    expect(data.files["src/c.js"]!.runtimeDiff).toEqual([
+      { type: "del", text: "export const c = 1;" },
+      { type: "add", text: "export const c = 2;" },
+    ]);
+    expect(data.summary).toHaveProperty("allTeacherLowUsd");
+    expect(data.summary).toHaveProperty("allTeacherHighUsd");
   });
 
   it("the public replay contains no source code, recipe text, rule text or code in diagnostics", () => {
@@ -210,6 +230,11 @@ describe("replay data", () => {
     const failed = data.timeline.find((e) => e.type === "student_result" && e.result === "failed")!;
     expect(failed.reasons).toContain("escape hatch as-any at line 3");
     expect(failed.reasons!.join(" ")).toContain("TS2322");
+    // The behaviour-change flag survives, but no runtime-diff code does.
+    expect(data.files["src/c.js"]!.behaviourChanged).toBe(true);
+    expect(data.files["src/c.js"]!.runtimeDiff).toBeUndefined();
+    expect(json).not.toContain("export const c = 1");
+    expect(json).not.toContain("export const c = 2");
   });
 
   it("lineDiff finds added, removed and unchanged lines", () => {

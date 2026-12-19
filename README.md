@@ -2,7 +2,7 @@
 
 **Lithify turns loose JavaScript into solid TypeScript.**
 
-Lithify migrates a JavaScript codebase to strict TypeScript automatically. Claude writes a repository-specific migration recipe once from a small covering set of files; cheap open models (through Nexus Auto) apply that recipe to every remaining file; the TypeScript compiler API checks every result for zero errors and zero escape hatches; and failures get a targeted teacher repair that feeds new rules back into the recipe, so the pass rate climbs during the run. Everything happens on a new git branch in your repo, one commit per batch, with a resumable `.lithify/` state directory and a deterministic replay app.
+Lithify migrates a JavaScript codebase to strict TypeScript automatically. Claude writes a repository-specific migration recipe once from a small covering set of files; cheap open models (through Nexus Auto) apply that recipe to every remaining file; the TypeScript compiler API checks every result for zero errors and zero escape hatches; and failures get a targeted teacher repair that feeds new rules back into the recipe. Everything happens on a new git branch in your repo, one commit per batch, with a resumable `.lithify/` state directory and a deterministic replay app.
 
 ![Lithify dependency map and recipe panel (public replay of the validator.js run)](docs/screenshots/map.png)
 
@@ -25,11 +25,18 @@ Run on 2026-12-18/19 against `validatorjs/validator.js` (MIT, pinned commit `9ff
 | Runtime equivalence (types stripped vs original) | 114 identical, 0 changed |
 | Student API cost (open models via Nexus Auto) | $0.9739 (113 calls) |
 | Teacher estimate (Claude handoff, list prices) | $0.6002 (10 calls, estimate only) |
-| **Lithify API-equivalent total** | **$1.5741** |
-| All-teacher estimate (from tokens, same list prices) | **$9.7281 (estimate)** — Lithify is ~6.2× cheaper |
+| **Lithify API-equivalent total** | **$1.5741** — known interactive Claude session costs ($4.03, incomplete) are already higher than the $0.60 teacher estimate |
+| All-Claude estimate (from tokens, same list prices) | **$1.9288 – $9.7281 (estimate range)** — see below |
 | User-entered Claude session costs | $4.03 known across 6 of 11 requests — **incomplete** (001–004, 007 unknown) |
 
-The full report is generated from the logs by `lithify report` (`demo-run/LITHIFY_REPORT.md` and `demo-run/report.json` in a local checkout; nothing in `demo-run/` is committed). Cost lines are shown separately on purpose: student API spend is real; the teacher figure is an API-list-price estimate of handoff work; user-entered Claude Code session costs are separate and incomplete. The all-teacher estimate prices every logged call's tokens at the teacher model's list price (`claude-opus-5-5`: $4/$0.20 cached/$20 per million input/cached/output) and says plainly whether Lithify is cheaper.
+First-try pass rate per batch (10 / 25 / 25 / 43 / 6 / 1 / 1 files): 80.0% · 84.0% · 84.0% · 83.7% · 83.3% · 0% (1 file, repaired) · 100%. The rate is steady across the run rather than climbing: the recipe's learned rules help, but each batch also reaches harder files.
+
+The full report is generated from the logs by `lithify report` (`demo-run/LITHIFY_REPORT.md` and `demo-run/report.json` in a local checkout; nothing in `demo-run/` is committed). Cost lines are shown separately on purpose: student API spend is real; the teacher figure is an API-list-price estimate of handoff work; user-entered Claude Code session costs are separate and incomplete. The all-Claude estimate is a range, both ends priced at the teacher model's list price (`claude-opus-5-5`: $4/$0.20 cached/$20 per million input/cached/output):
+
+- **Low ($1.9288)** — a one-pass Claude run: the logged student input tokens, output counted once (the token count of the final `.ts` files, ~52k tokens — the open models actually produced ~417k output tokens, and the 5 largest student calls alone are ~38% of student output), plus the teacher's covering-set and recipe work (requests 001–003). Assumes Claude needs no retries or repairs after the covering set.
+- **High ($9.7281)** — every logged call's tokens at the same list prices, including retries, repairs and the unusually long student outputs.
+
+A single "× cheaper" figure is not supportable from this run, so none is claimed.
 
 ## Quick start (mock provider, no keys)
 
@@ -115,8 +122,9 @@ All settings live in `lithify.config.json` (target repo root or `.lithify/`), wi
 ## The app and replay
 
 - `lithify replay <run-dir> --speed 4` opens the local replay app (reads `.lithify/` logs read-only). A saved `replay.json` (written under `demo-run/`, git-ignored) can also be passed directly: `npm run lithify -- replay demo-run/replay.json --speed 4`.
+- Playback: **Space** plays/pauses and **← / →** step one event backward/forward. For screenshots and recording, the replay accepts URL parameters: `?t=<ms>` or `?t=end` opens at that point in the timeline, `?file=<path>` selects a file in the detail panel, and `?speed=<n>` sets the playback speed — e.g. `?t=end&file=src/lib/alpha.js` (works in the local app and in the static `site/` build). A file that failed the runtime check shows **"What the open model changed"** above its diff, taken from the runtime diff saved in `.lithify/teacher/request-NNN.md`, with the exact changed characters highlighted.
 - The timeline is deterministic: events are derived from the logs in order with synthetic durations, so playback at 1×/4×/16× and scrubbing always land on the same state. Motion (state change circle→diamond, path lighting, compiler sweep, rule-learned slide/link, diff reveal) ends in a still state and is disabled under `prefers-reduced-motion`.
-- The local replay shows validator.js code in the before/after diff. The public static build (`site/`, produced by `lithify build-site`) contains none of it: only file names, statuses, diagnostics without code, and numbers.
+- The local replay shows validator.js code in the before/after diff and in the runtime-change section. The public static build (`site/`, produced by `lithify build-site`) contains none of it: only file names, statuses, diagnostics without code, numbers, and — for files whose behaviour change was caught — a plain note that a behaviour change was caught and repaired, with no code.
 - Fonts (Space Grotesk, JetBrains Mono) and d3 are bundled locally, so both local and public replay work offline.
 
 ## Limits

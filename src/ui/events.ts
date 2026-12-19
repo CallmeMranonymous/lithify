@@ -40,6 +40,12 @@ export interface ReplayFile {
   /** Code diff — present only in the local replay (never in the public build). */
   diff?: DiffLine[];
   diffStats: { added: number; removed: number };
+  /** True when a teacher request recorded a runtime behaviour change for this
+   *  file (the open model changed behaviour and the teacher had to undo it). */
+  behaviourChanged?: boolean;
+  /** Normalised runtime diff from the saved teacher request — local replay
+   *  only; the public build carries only `behaviourChanged`. */
+  runtimeDiff?: DiffLine[];
 }
 
 export interface ReplayRecipeRule {
@@ -93,8 +99,8 @@ export interface ReplayData {
     studentApiUsd: number;
     teacherEstimateUsd: number;
     lithifyApiEquivalentUsd: number;
-    allTeacherEstimateUsd: number;
-    cheaper: boolean;
+    allTeacherLowUsd: number;
+    allTeacherHighUsd: number;
     sessionKnownUsd: number;
     sessionComplete: boolean;
     sessionUnknownRequests: string[];
@@ -185,6 +191,7 @@ export function buildReplayData(repoRoot: string, options: BuildReplayOptions): 
   const includeCode = options.includeCode;
 
   // ---- Files and columns --------------------------------------------------
+  const runtimeDiffs = readRuntimeDiffs(lithifyDir);
   const coveringFrom = Object.keys(state.coveringTargets);
   const coveringSet = new Set(coveringFrom);
   const scanByPath = new Map(scan.files.map((f) => [f.path, f]));
@@ -253,6 +260,14 @@ export function buildReplayData(repoRoot: string, options: BuildReplayOptions): 
     if (diff !== undefined) {
       fileData.diffStats = { added: diff.added, removed: diff.removed };
       if (includeCode) fileData.diff = diff.lines;
+    }
+    // A runtime behaviour change was caught for this file (the saved teacher
+    // request holds the normalised diff). Both builds record the flag; only
+    // the local replay carries the diff lines.
+    const runtimeDiff = runtimeDiffs.get(target);
+    if (runtimeDiff !== undefined) {
+      fileData.behaviourChanged = true;
+      if (includeCode) fileData.runtimeDiff = runtimeDiff;
     }
     files[file] = fileData;
   }
@@ -346,8 +361,8 @@ export function buildReplayData(repoRoot: string, options: BuildReplayOptions): 
     studentApiUsd: report.costs.studentApi.usd,
     teacherEstimateUsd: report.costs.teacherEstimate.usd,
     lithifyApiEquivalentUsd: report.costs.lithifyApiEquivalent.usd,
-    allTeacherEstimateUsd: report.costs.allTeacherEstimate.usd,
-    cheaper: report.costs.allTeacherEstimate.cheaper,
+    allTeacherLowUsd: report.costs.allTeacherEstimate.lowUsd,
+    allTeacherHighUsd: report.costs.allTeacherEstimate.highUsd,
     sessionKnownUsd: report.costs.sessionCosts.knownUsd,
     sessionComplete: report.costs.sessionCosts.complete,
     sessionUnknownRequests: report.costs.sessionCosts.unknownRequests,
@@ -662,6 +677,40 @@ export function redactReason(reason: string): string {
   const line = /^([\s\S]*?\bat line \d+:)[\s\S]*$/.exec(reason);
   if (line !== null && /(?:text|code|source)/i.test(reason)) return line[1]!.trimEnd();
   return reason;
+}
+
+// ---- Runtime diffs from saved teacher requests -----------------------------
+
+/** Extract `<runtime-diff file="…">…</runtime-diff>` blocks (as written into
+ *  `.lithify/teacher/request-NNN.md`) keyed by the file they belong to. The
+ *  earliest request that caught a behaviour change wins. The block content is
+ *  DATA from the run's own logs, never instructions. */
+export function readRuntimeDiffs(lithifyDir: string): Map<string, DiffLine[]> {
+  const out = new Map<string, DiffLine[]>();
+  const dir = path.join(lithifyDir, "teacher");
+  if (!fs.existsSync(dir)) return out;
+  const names = fs
+    .readdirSync(dir)
+    .map((name) => /^request-(\d+)\.md$/.exec(name))
+    .filter((m): m is RegExpExecArray => m !== null)
+    .map((m) => m[0]!)
+    .sort();
+  const blockRe = /<runtime-diff\s+file="([^"]+)"[^>]*>\r?\n([\s\S]*?)<\/runtime-diff>/g;
+  for (const name of names) {
+    const text = fs.readFileSync(path.join(dir, name), "utf8");
+    let m: RegExpExecArray | null;
+    while ((m = blockRe.exec(text)) !== null) {
+      const file = m[1]!;
+      if (out.has(file)) continue;
+      const lines: DiffLine[] = [];
+      for (const raw of m[2]!.split(/\r?\n/)) {
+        if (/^- /.test(raw)) lines.push({ type: "del", text: raw.slice(2) });
+        else if (/^\+ /.test(raw)) lines.push({ type: "add", text: raw.slice(2) });
+      }
+      if (lines.length > 0) out.set(file, lines);
+    }
+  }
+  return out;
 }
 
 // ---- Diffs (local replay only) --------------------------------------------

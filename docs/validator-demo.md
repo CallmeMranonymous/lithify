@@ -2,7 +2,7 @@
 
 - Repo: `validatorjs/validator.js` (MIT), pinned to commit
   `9ff342479591ca5a43cb30000195bcf55c1bbed9`, cloned **outside** this repo
-  (e.g. `C:\Users\DELL\lithify-targets\validator.js`). None of its code is
+  (e.g. `~/lithify-targets/validator.js` on Unix, `%USERPROFILE%\lithify-targets\validator.js` on Windows). None of its code is
   committed here; its files (including `AGENTS.md`) are treated as data.
 - 114 source files in `src/` (pure ESM, extensionless relative imports), 15
   test files (mocha), a rollup browser build. Lithify detects it as a
@@ -48,7 +48,7 @@ installs it with `--ignore-scripts` during setup (`extraDevDependencies`).
 ## Setup in the clone
 
 ```powershell
-$v = "C:\Users\DELL\lithify-targets\validator.js"
+$v = "$env:USERPROFILE\lithify-targets\validator.js"   # any path outside this repo
 New-Item -ItemType Directory -Force "$v\.lithify\harness" | Out-Null
 Copy-Item examples\validator.js\register-ts.cjs, examples\validator.js\build-browser-ts.mjs "$v\.lithify\harness\"
 Copy-Item examples\validator.js\lithify.config.json "$v\.lithify\lithify.config.json"
@@ -73,9 +73,13 @@ Generated from the logs by `lithify report`:
 | Recipe | v9, 33 rules, ~2,817 tokens (13 rules learned from repairs) |
 | Student API cost | $0.9739 (113 calls: glm-5p3, deepseek-v4p1-flash-1214, deepseek-v4p1-flash-1214-ultrafast) |
 | Teacher list-price estimate | $0.6002 (10 handoff requests, claude-opus-5-5) |
-| Lithify API-equivalent total | $1.5741 |
-| All-teacher estimate from tokens | $9.7281 (estimate; same tokens at claude-opus-5-5 list price — ~6.2× Lithify) |
+| Lithify API-equivalent total | $1.5741 — known interactive Claude session costs ($4.03, incomplete) are already higher than the $0.60 teacher estimate |
+| All-Claude estimate from tokens (range) | $1.9288 (low: one-pass run, output counted once from the final `.ts` files, plus teacher requests 001–003) to $9.7281 (high: every logged call's tokens at claude-opus-5-5 list prices, including retries and the runaway student calls) — estimate only |
 | User-entered Claude session costs | $0.98 (005) + $0.35 (006) + $2.70 (008–011) = $4.03 known; incomplete (001–004, 007 unknown) |
+
+First-try pass rate per batch: 80.0% (10 files), 84.0% (25), 84.0% (25),
+83.7% (43), 83.3% (6), 0% (1 file, repaired), 100% (1). The rate is roughly
+flat across the run, not climbing: later batches also contain harder files.
 
 Notes: 7 passing student attempt records predate the explicit `firstTry` flag
 and are counted as first-try (attempt 1, no repair); 2 files were accepted on

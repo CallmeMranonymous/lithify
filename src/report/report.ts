@@ -124,16 +124,26 @@ export interface Report {
     lithifyApiEquivalent: { usd: number; note: string };
     sessionCosts: SessionCosts & { note: string };
     allTeacherEstimate: {
+      /** Low end of the range: one-pass Claude run (see lowMethod). */
+      lowUsd: number;
+      /** High end of the range: every logged call priced at teacher list prices. */
+      highUsd: number;
+      /** Same as highUsd (kept for readers of older report.json files). */
       usd: number;
       teacherModel: string;
       pricing: ModelPricing;
       method: string;
+      lowMethod: string;
       label: "estimate";
-      cheaper: boolean;
-      multiple: number | null;
       comparison: string;
       studentTokensUsd: number;
       teacherTokensUsd: number;
+      lowInputUsd: number;
+      lowFinalOutputTokens: number;
+      lowFinalOutputUsd: number;
+      lowFinalOutputFiles: number;
+      lowTeacherSetupUsd: number;
+      lowTeacherSetupCalls: number;
     };
   };
   recipe: {
@@ -490,6 +500,9 @@ export function buildReport(options: ReportOptions): Report {
   };
 
   // All-teacher estimate from tokens, priced like the teacher actually used.
+  // Shown as a range: the high end prices every logged call's tokens at the
+  // teacher's list price (including retries, repairs and any runaway student
+  // calls); the low end assumes a one-pass Claude run.
   const teacherModel = mostCommonModel(teacherCalls) ?? config.models.directTeacher;
   const teacherPricing =
     config.pricing[teacherModel] ?? DEFAULT_CONFIG.pricing[teacherModel] ?? DEFAULT_CONFIG.pricing["claude-sonnet-5-5"]!;
@@ -508,24 +521,111 @@ export function buildReport(options: ReportOptions): Report {
   }
   studentTokensUsd = round8(studentTokensUsd);
   teacherTokensUsd = round8(teacherTokensUsd);
-  const allTeacherUsd = round8(studentTokensUsd + teacherTokensUsd);
-  const cheaper = lithifyApiEquivalentUsd < allTeacherUsd;
-  const multiple =
-    lithifyApiEquivalentUsd > 0 ? Math.round((allTeacherUsd / lithifyApiEquivalentUsd) * 100) / 100 : null;
-  const comparison = cheaper
-    ? `Lithify is cheaper on a like-for-like API list-price basis: $${lithifyApiEquivalentUsd.toFixed(4)} vs ` +
-      `$${allTeacherUsd.toFixed(4)} all-teacher (${multiple ?? "?"}× more expensive if every call were the teacher).`
-    : `Lithify is NOT cheaper than the all-teacher estimate on a like-for-like API list-price basis: ` +
-      `$${lithifyApiEquivalentUsd.toFixed(4)} vs $${allTeacherUsd.toFixed(4)} all-teacher.`;
+  const allTeacherHighUsd = round8(studentTokensUsd + teacherTokensUsd);
+
+  // Low end: the logged student input tokens at the teacher's list price,
+  // output counted once (the final migrated .ts files' token count) and only
+  // the teacher's covering-set + recipe work (the calls before the first
+  // student call that touch the covering targets or recipe.md).
+  let lowInputUsd = 0;
+  for (const call of studentCalls) {
+    lowInputUsd +=
+      computeCost(teacherPricing, {
+        inputTokens: call.inputTokens ?? 0,
+        outputTokens: 0,
+        cacheReadTokens: call.cacheReadTokens ?? 0,
+        cacheWriteTokens: call.cacheWriteTokens ?? 0,
+      }) ?? 0;
+  }
+  lowInputUsd = round8(lowInputUsd);
+  let lowFinalOutputTokens = 0;
+  let lowFinalOutputFiles = 0;
+  let lowOutputFallbackTokens = 0;
+  for (const rec of studentRecords) {
+    if (rec.status !== "passed" && rec.status !== "repaired") continue;
+    const targetAbs = path.join(repoRoot, ...rec.target.split("/"));
+    if (fs.existsSync(targetAbs)) {
+      lowFinalOutputTokens += estimateTokens(fs.readFileSync(targetAbs, "utf8"));
+      lowFinalOutputFiles += 1;
+    } else {
+      // Target not readable: fall back to the logged output for this file's calls.
+      for (const call of studentCalls) {
+        if ((call.file ?? call.files?.[0]) === rec.target) lowOutputFallbackTokens += call.outputTokens ?? 0;
+      }
+    }
+  }
+  if (lowOutputFallbackTokens > 0) {
+    lowFinalOutputTokens += lowOutputFallbackTokens;
+    notes.push(
+      `${lowOutputFallbackTokens} output token(s) in the low-end all-teacher estimate come from the call log because ` +
+        "some migrated files were not readable at report time.",
+    );
+  }
+  const lowFinalOutputUsd = round8(
+    computeCost(teacherPricing, {
+      inputTokens: 0,
+      outputTokens: lowFinalOutputTokens,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    }) ?? 0,
+  );
+  const coveringTargetSet = new Set(Object.values(state.coveringTargets));
+  const firstStudentTs = calls.find((c) => c.role === "student")?.timestamp;
+  let lowTeacherSetupUsd = 0;
+  let lowTeacherSetupCalls = 0;
+  for (const call of teacherCalls) {
+    const callFiles = call.files ?? (call.file !== undefined ? [call.file] : []);
+    const isRecipeCall = callFiles.includes(".lithify/recipe.md");
+    const isCoveringCall = callFiles.length > 0 && callFiles.every((f) => coveringTargetSet.has(f));
+    if (!isRecipeCall && !isCoveringCall) continue;
+    if (firstStudentTs !== undefined && call.timestamp >= firstStudentTs) continue;
+    lowTeacherSetupUsd += call.costUsd ?? 0;
+    lowTeacherSetupCalls += 1;
+  }
+  lowTeacherSetupUsd = round8(lowTeacherSetupUsd);
+  const allTeacherLowUsd = round8(lowInputUsd + lowFinalOutputUsd + lowTeacherSetupUsd);
+
+  // Share of student output tokens in the largest student calls (context for
+  // why the high end is high).
+  const studentOutputs = studentCalls.map((c) => c.outputTokens ?? 0).sort((a, b) => b - a);
+  const studentOutputTotal = studentOutputs.reduce((s, n) => s + n, 0);
+  const topOutputs = studentOutputs.slice(0, 5).reduce((s, n) => s + n, 0);
+  const topShare = studentOutputTotal > 0 ? topOutputs / studentOutputTotal : 0;
+
   const priceStr = (n: number) => `$${n.toFixed(2)}/M`;
   const allTeacherMethod =
     `Every call in calls.jsonl (student and teacher) is priced at the teacher model used in this run ` +
     `(${teacherModel}) API list price: input ${priceStr(teacherPricing.inputPerMillion)}, ` +
     `cached read ${priceStr(teacherPricing.cachedReadPerMillion ?? 0)}, ` +
     `cache write ${priceStr(teacherPricing.cacheWritePerMillion ?? 0)}, output ${priceStr(teacherPricing.outputPerMillion)}, ` +
-    `using the recorded token counts (student calls: ${tokens.inputTokens} input, ${tokens.cacheReadTokens} cached read, ` +
-    `${tokens.outputTokens} output). It assumes Claude would produce the same token counts for the same work; ` +
-    "it excludes interactive-session overhead and calls that failed with no usage recorded.";
+    `using the recorded token counts (student calls: ${studentCalls.reduce((s, c) => s + (c.inputTokens ?? 0), 0)} input, ` +
+    `${studentCalls.reduce((s, c) => s + (c.cacheReadTokens ?? 0), 0)} cached read, ` +
+    `${studentCalls.reduce((s, c) => s + (c.outputTokens ?? 0), 0)} output; teacher calls: ` +
+    `${teacherCalls.reduce((s, c) => s + (c.inputTokens ?? 0), 0)} input, ` +
+    `${teacherCalls.reduce((s, c) => s + (c.outputTokens ?? 0), 0)} output). It assumes Claude would produce the same ` +
+    "token counts for the same work, including retries, repairs and any unusually long student outputs" +
+    (topShare >= 0.25
+      ? ` (the 5 largest student calls alone are ${(topShare * 100).toFixed(1)}% of student output tokens)`
+      : "") +
+    "; it excludes interactive-session overhead and calls that failed with no usage recorded.";
+  const allTeacherLowMethod =
+    `Claude does the same work in one pass. Input is the logged student input ` +
+    `(${studentCalls.reduce((s, c) => s + (c.inputTokens ?? 0), 0)} input + ` +
+    `${studentCalls.reduce((s, c) => s + (c.cacheReadTokens ?? 0), 0)} cached read + ` +
+    `${studentCalls.reduce((s, c) => s + (c.cacheWriteTokens ?? 0), 0)} cache write tokens) at the teacher list price; ` +
+    `output is counted once — the token count of the final migrated .ts files (${lowFinalOutputTokens} tokens across ` +
+    `${lowFinalOutputFiles} file(s), ~4 chars per token) instead of the ` +
+    `${studentCalls.reduce((s, c) => s + (c.outputTokens ?? 0), 0)} output tokens the open models actually produced; ` +
+    `plus the teacher's covering-set and recipe work (${lowTeacherSetupCalls} call(s) before the first student call, ` +
+    `$${lowTeacherSetupUsd.toFixed(4)}). It assumes Claude needs no retries or repairs after the covering set and ` +
+    "excludes interactive-session overhead.";
+  const comparison =
+    `All-Claude estimate (list prices, estimate only): $${allTeacherLowUsd.toFixed(4)} (low) to ` +
+    `$${allTeacherHighUsd.toFixed(4)} (high). Lithify API-equivalent total: $${lithifyApiEquivalentUsd.toFixed(4)}. ` +
+    `Known interactive Claude session costs: $${sessionCosts.knownUsd.toFixed(2)} (${sessionCosts.complete ? "complete" : "incomplete"})` +
+    (sessionCosts.knownUsd > teacherEstimateUsd
+      ? ` — already higher than the $${teacherEstimateUsd.toFixed(4)} teacher estimate.`
+      : ".");
 
   // ---- Recipe -------------------------------------------------------------
   const recipeVersions = listRecipeVersions(lithifyDir);
@@ -679,16 +779,23 @@ export function buildReport(options: ReportOptions): Report {
       },
       sessionCosts,
       allTeacherEstimate: {
-        usd: allTeacherUsd,
+        lowUsd: allTeacherLowUsd,
+        highUsd: allTeacherHighUsd,
+        usd: allTeacherHighUsd,
         teacherModel,
         pricing: teacherPricing,
         method: allTeacherMethod,
+        lowMethod: allTeacherLowMethod,
         label: "estimate",
-        cheaper,
-        multiple,
         comparison,
         studentTokensUsd,
         teacherTokensUsd,
+        lowInputUsd,
+        lowFinalOutputTokens,
+        lowFinalOutputUsd,
+        lowFinalOutputFiles,
+        lowTeacherSetupUsd,
+        lowTeacherSetupCalls,
       },
     },
     recipe,
@@ -820,10 +927,25 @@ export function renderReportMarkdown(report: Report): string {
   if (c.teacherApi.calls > 0) {
     lines.push(`| Teacher API (Claude) | ${usd(c.teacherApi.usd)} | ${c.teacherApi.calls} calls; ${c.teacherApi.note} |`);
   }
-  lines.push(`| **Lithify API-equivalent total** | **${usd(c.lithifyApiEquivalent.usd)}** | ${c.lithifyApiEquivalent.note} |`);
+  const sessionNote =
+    c.sessionCosts.entries.length > 0 && c.sessionCosts.knownUsd > c.teacherEstimate.usd
+      ? ` Known interactive Claude session costs (${usd(c.sessionCosts.knownUsd, 2)}, ${
+          c.sessionCosts.complete ? "complete" : "incomplete"
+        }) are higher than the ${usd(c.teacherEstimate.usd)} estimate.`
+      : "";
   lines.push(
-    `| All-teacher estimate (from tokens) | ${usd(c.allTeacherEstimate.usd)} | **Estimate**, not a bill. ${c.allTeacherEstimate.method} |`,
+    `| **Lithify API-equivalent total** | **${usd(c.lithifyApiEquivalent.usd)}** | ${c.lithifyApiEquivalent.note} ${sessionNote.trim()} |`,
   );
+  lines.push(
+    `| All-teacher estimate (range) | **${usd(c.allTeacherEstimate.lowUsd)} – ${usd(c.allTeacherEstimate.highUsd)}** | ` +
+      "**Estimate range**, not a bill. Low: a one-pass Claude run (output counted once, from the final .ts files). " +
+      "High: every logged call's tokens at the teacher's list price. See below. |",
+  );
+  lines.push("");
+  lines.push("### How the all-teacher range is computed");
+  lines.push("");
+  lines.push(`- **Low (${usd(c.allTeacherEstimate.lowUsd)}):** ${c.allTeacherEstimate.lowMethod}`);
+  lines.push(`- **High (${usd(c.allTeacherEstimate.highUsd)}):** ${c.allTeacherEstimate.method}`);
   lines.push("");
   lines.push(`**Comparison (like for like, API list prices):** ${c.allTeacherEstimate.comparison}`);
   lines.push("");

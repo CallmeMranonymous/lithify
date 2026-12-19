@@ -582,7 +582,9 @@ function runReport(target: string, flags: Map<string, string | boolean>): number
         `  tests: ${r.tests.final?.passed ?? "?"} passing, ${r.tests.final?.failed ?? "?"} failing`,
         `  student API: $${r.costs.studentApi.usd.toFixed(4)}; teacher estimate: $${r.costs.teacherEstimate.usd.toFixed(4)}; ` +
           `API-equivalent total: $${r.costs.lithifyApiEquivalent.usd.toFixed(4)}`,
-        `  all-teacher estimate: $${r.costs.allTeacherEstimate.usd.toFixed(4)} (estimate) — ${r.costs.allTeacherEstimate.comparison}`,
+        `  all-teacher estimate (range): $${r.costs.allTeacherEstimate.lowUsd.toFixed(4)}–` +
+          `$${r.costs.allTeacherEstimate.highUsd.toFixed(4)} (estimate; low = one-pass output from the final .ts files, ` +
+          "high = every logged call's tokens at teacher list prices)",
         `  session costs: $${r.costs.sessionCosts.knownUsd.toFixed(2)} known — ${r.costs.sessionCosts.complete ? "complete" : "INCOMPLETE"}`,
         `Wrote ${result.reportJsonPath}`,
         `Wrote ${result.reportMarkdownPath}`,

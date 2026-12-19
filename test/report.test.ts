@@ -288,7 +288,7 @@ describe("report building from logs", () => {
     expect(report.recipe.otherDecisions).toHaveLength(1);
   });
 
-  it("splits student API cost, teacher estimate, session costs and the all-teacher estimate", () => {
+  it("splits student API cost, teacher estimate, session costs and the all-teacher range", () => {
     const repo = makeRun();
     const report = buildReport({ repoRoot: repo, sessionCosts: [{ requests: ["001", "002"], usd: 0.75 }] });
     expect(report.costs.studentApi).toMatchObject({ usd: 0.03, calls: 2, unpricedCalls: 0 });
@@ -298,29 +298,49 @@ describe("report building from logs", () => {
     expect(report.costs.sessionCosts.knownUsd).toBeCloseTo(0.75, 10);
     expect(report.costs.sessionCosts.unknownRequests).toEqual(["003"]);
     expect(report.costs.sessionCosts.complete).toBe(false);
-    // All-teacher: every call priced at claude-opus-5-5 ($4/M in, $0.20/M cached read, $20/M out).
+    // High end: every call priced at claude-opus-5-5 ($4/M in, $0.20/M cached read, $20/M out).
     const expectedStudent = (3000 / 1e6) * 4 + (1500 / 1e6) * 20 + (100 / 1e6) * 0.2;
     const expectedTeacher = (1000 / 1e6) * 4 + (500 / 1e6) * 20;
     const allTeacher = report.costs.allTeacherEstimate;
     expect(allTeacher.teacherModel).toBe("claude-opus-5-5");
     expect(allTeacher.studentTokensUsd).toBeCloseTo(expectedStudent, 8);
     expect(allTeacher.teacherTokensUsd).toBeCloseTo(expectedTeacher, 8);
+    expect(allTeacher.highUsd).toBeCloseTo(expectedStudent + expectedTeacher, 8);
     expect(allTeacher.usd).toBeCloseTo(expectedStudent + expectedTeacher, 8);
+    // Low end: logged student input + the final .ts files' tokens + teacher
+    // calls before the first student call (covering set + recipe only).
+    const finalTokens =
+      Math.ceil(fs.readFileSync(path.join(repo, "src/b.ts"), "utf8").length / 4) +
+      Math.ceil(fs.readFileSync(path.join(repo, "src/c.ts"), "utf8").length / 4) +
+      Math.ceil(fs.readFileSync(path.join(repo, "src/d.ts"), "utf8").length / 4);
+    const lowInput = (3000 / 1e6) * 4 + (100 / 1e6) * 0.2;
+    const lowOutput = (finalTokens / 1e6) * 20;
+    expect(allTeacher.lowFinalOutputTokens).toBe(finalTokens);
+    expect(allTeacher.lowFinalOutputFiles).toBe(3);
+    expect(allTeacher.lowInputUsd).toBeCloseTo(lowInput, 8);
+    expect(allTeacher.lowFinalOutputUsd).toBeCloseTo(lowOutput, 8);
+    expect(allTeacher.lowTeacherSetupUsd).toBeCloseTo(0.01, 8);
+    expect(allTeacher.lowTeacherSetupCalls).toBe(1);
+    expect(allTeacher.lowUsd).toBeCloseTo(lowInput + lowOutput + 0.01, 8);
+    expect(allTeacher.lowUsd).toBeLessThan(allTeacher.highUsd);
     expect(allTeacher.label).toBe("estimate");
     expect(allTeacher.method).toContain("claude-opus-5-5");
     expect(allTeacher.method).toContain("API list price");
-    expect(allTeacher.cheaper).toBe(true);
-    expect(allTeacher.comparison).toContain("Lithify is cheaper");
-    expect(allTeacher.multiple).toBeGreaterThan(1);
+    expect(allTeacher.lowMethod).toContain("one pass");
+    expect(allTeacher.comparison).toContain("low");
+    expect(allTeacher.comparison).toContain("high");
+    expect(allTeacher.comparison).not.toMatch(/cheaper|×/i);
+    // Known session costs ($0.75) exceed the teacher estimate ($0.01).
+    expect(allTeacher.comparison).toContain("higher than the $0.0100 teacher estimate");
   });
 
-  it("says so plainly when Lithify is not cheaper", () => {
+  it("never makes a multiplier or cheaper claim even when the student cost is huge", () => {
     const repo = makeRun({ studentCost: 100 });
     const report = buildReport({ repoRoot: repo });
     expect(report.costs.studentApi.usd).toBeCloseTo(100, 8);
-    expect(report.costs.allTeacherEstimate.usd).toBeLessThan(report.costs.lithifyApiEquivalent.usd);
-    expect(report.costs.allTeacherEstimate.cheaper).toBe(false);
-    expect(report.costs.allTeacherEstimate.comparison).toContain("NOT cheaper");
+    expect(report.costs.allTeacherEstimate.highUsd).toBeLessThan(report.costs.lithifyApiEquivalent.usd);
+    expect(report.costs.allTeacherEstimate.comparison).not.toMatch(/cheaper|×/i);
+    expect(JSON.stringify(report.costs.allTeacherEstimate)).not.toMatch(/"cheaper"|"multiple"/);
   });
 
   it("marks session costs complete once every teacher request has an entered cost", () => {
@@ -353,14 +373,19 @@ describe("report building from logs", () => {
     const md = renderReportMarkdown(report);
     expect(md).toContain("# Lithify report — repo");
     expect(md).toContain("## Cost");
-    expect(md).toContain("All-teacher estimate (from tokens)");
-    expect(md).toContain("**Estimate**");
+    expect(md).toContain("All-teacher estimate (range)");
+    expect(md).toContain("**Estimate range**");
+    expect(md).toContain("### How the all-teacher range is computed");
+    expect(md).toContain("**Low ($");
+    expect(md).toContain("**High ($");
     expect(md).toContain("INCOMPLETE");
     expect(md).toContain("## First-try pass rate per batch");
     expect(md).toContain("## Recipe and learned rules");
     expect(md).toContain("`as never` type workarounds");
     expect(md).toContain("src/b.ts");
-    expect(md).toContain("Lithify is cheaper");
+    expect(md).not.toMatch(/cheaper|×/i);
+    // Known session costs ($0.50) are higher than the $0.01 teacher estimate.
+    expect(md).toContain("Known interactive Claude session costs ($0.50, incomplete) are higher than the $0.0100 estimate.");
   });
 
   it("writeReport --out writes both files into the output dir and leaves the repo untouched", () => {
