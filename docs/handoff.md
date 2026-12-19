@@ -45,9 +45,10 @@ still go through Nexus Auto.
    through the same apply + strict compiler checks as an API reply.
 
 Work is grouped to limit interruptions: one request for all covering-set files,
-one per repair round for all still-failing files, one for the recipe. (One per
-batch for failed files and proposed rules is defined as a request kind and will
-be wired in with the batch pipeline.)
+one for the recipe, and one repair request per group of failed files in a batch
+(up to 8 files / ~60 KB each; a larger file goes alone). In the real validator.js
+run that was 11 request files in total (3 recipe-step requests + 7 batch repairs
+consumed; request 004 was superseded and replaced by a later request).
 
 Resumes never repeat finished work: answered requests are replayed from their
 response files by id, and the run state records where the step stopped.

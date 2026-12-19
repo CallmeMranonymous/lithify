@@ -56,3 +56,30 @@ Copy-Item examples\validator.js\lithify.config.json "$v\.lithify\lithify.config.
 
 `.lithify/` is excluded via `.git/info/exclude`, so this never dirties the
 repo.
+
+## Final run results (2026-12-18/19, handoff teacher)
+
+Branch `lithify/20261218-150836` in the external clone (never committed here).
+Generated from the logs by `lithify report`:
+
+| Measure | Value |
+|---|---|
+| Files | 114 (3 covering + 111 student) |
+| First-try / on retry / repaired / needs-human | 92 / 2 / 17 / 0 |
+| Escape hatches | 0 (strictness 100) |
+| `as never` type workarounds | 13 assertions on 12 lines in 6 files (reported, not failing) |
+| Tests | 323 passing before and after, 0 failing |
+| Runtime equivalence | 114 identical, 0 changed |
+| Recipe | v9, 33 rules, ~2,817 tokens (13 rules learned from repairs) |
+| Student API cost | $0.9739 (113 calls: glm-5p3, deepseek-v4p1-flash-1214, deepseek-v4p1-flash-1214-ultrafast) |
+| Teacher list-price estimate | $0.6002 (10 handoff requests, claude-opus-5-5) |
+| Lithify API-equivalent total | $1.5741 |
+| All-teacher estimate from tokens | $9.7281 (estimate; same tokens at claude-opus-5-5 list price — ~6.2× Lithify) |
+| User-entered Claude session costs | $0.98 (005) + $0.35 (006) + $2.70 (008–011) = $4.03 known; incomplete (001–004, 007 unknown) |
+
+Notes: 7 passing student attempt records predate the explicit `firstTry` flag
+and are counted as first-try (attempt 1, no repair); 2 files were accepted on
+resume by rechecking a saved version with no model call (counted first-try);
+the per-attempt cost log differs from `calls.jsonl` by $0.0080 because one
+cut-off call was billed and logged only in `calls.jsonl`; the report uses
+`calls.jsonl` as the source of truth.

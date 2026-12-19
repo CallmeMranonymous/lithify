@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "description": "Lithify turns loose JavaScript into solid TypeScript.",
   "type": "module",
-  "license": "UNLICENSED",
+  "license": "MIT",
   "bin": {
     "lithify": "dist/cli.js"
   },
@@ -11,13 +11,17 @@
   "types": "dist/index.d.ts",
   "files": [
     "dist",
-    "README.md"
+    "README.md",
+    "LICENSE"
   ],
   "scripts": {
     "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run",
     "lithify": "tsx src/cli.ts",
-    "smoke": "tsx scripts/smoke.ts"
+    "smoke": "tsx scripts/smoke.ts",
+    "demo:mock": "tsx scripts/demo-mock.ts",
+    "build:site": "tsx src/cli.ts build-site"
   },
   "engines": {
     "node": ">=20"
