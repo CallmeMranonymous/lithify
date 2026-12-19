@@ -43,7 +43,7 @@ A single "× cheaper" figure is not supportable from this run, so none is claime
 Requires Node 20+ and git.
 
 ```bash
-git clone <this repo> lithify && cd lithify
+git clone https://github.com/CallmeMranonymous/lithify lithify && cd lithify
 npm install
 npm run build
 
@@ -140,22 +140,13 @@ All settings live in `lithify.config.json` (target repo root or `.lithify/`), wi
 
 ## How we built it with Nexus
 
-- Lithify was built through **`nexus claude`**, which routes coding turns between open and closed models.
+- Lithify was built by **Claude Code through Nexus Auto** (`nexus claude`), which routes coding turns between open and closed models.
 - Inside the product, Lithify sends its own **student calls through Nexus Auto** (`model: "auto"` on the Fireworks inference API; no Anthropic credential is attached to student calls so Auto stays on open models; the model is recorded from each response).
 - Teacher calls use Claude: the Nexus teacher attempt pins a Claude model ID on the Fireworks endpoint with `x-anthropic-api-key`, falling back to the Anthropic Messages API; the real validator.js run used **handoff mode** so Claude did the teacher work in an interactive session. What was confirmed live vs unknown is in [docs/nexus.md](docs/nexus.md).
 
-> **Screenshot placeholder 1 — Nexus session (`nexus claude` building Lithify):**  
-> _Add `docs/screenshots/nexus-session.png` here (marked space reserved)._
-
-> **Screenshot placeholder 2 — Nexus Auto routing Lithify's student calls / usage dashboard:**  
-> _Add `docs/screenshots/nexus-auto.png` here (marked space reserved)._
-
-> **Screenshot placeholder 3 — Nexus usage / cost view for the validator.js run:**  
-> _Add `docs/screenshots/nexus-usage.png` here (marked space reserved)._
-
 ### AI assistance
 
-Lithify was written with AI assistance (Claude Code, used through Nexus). The migration recipe for validator.js (`recipe.v1.md`) was written by Claude and **corrected on review before use**; later recipe versions (v2–v9) were learned from passing teacher repairs and logged in `.lithify/recipe-rules.json`. The model prompts are kept in individual files under `src/prompts/`.
+Lithify was built by Claude Code through Nexus Auto. A separate Claude session helped with planning, testing and review. The migration recipe for validator.js (`recipe.v1.md`) was written by Claude and **corrected on review before use**; later recipe versions (v2–v9) were learned from passing teacher repairs and logged in `.lithify/recipe-rules.json`. The model prompts are kept in individual files under `src/prompts/`.
 
 ## Third-party credits
 
