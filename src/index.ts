@@ -256,3 +256,15 @@ export type {
   SessionCosts,
   WriteReportResult,
 } from "./report/report.ts";
+
+export { buildReplayData, buildPublicReplayData, redactReason } from "./ui/events.ts";
+export type {
+  BuildReplayOptions,
+  DiffLine,
+  PipelineLiveEvent,
+  ReplayData,
+  ReplayFile,
+  TimelineEvent,
+} from "./ui/events.ts";
+export { assetsDir, buildStaticSite, openBrowser, startUiServer } from "./ui/server.ts";
+export type { UiServer, UiServerOptions } from "./ui/server.ts";

@@ -33,6 +33,7 @@ import { scanRepo } from "../scan/scan.ts";
 import { branchName, commitAll, createBranch, currentBranch, dirtyPaths, headCommit, isGitRepo } from "./git.ts";
 import { MIGRATED, appendAttempt, readPipelineState, saveCandidate, writePipelineState } from "./state.ts";
 import type { BatchRecord, BatchTestResult, FileRecord, PipelineState } from "./state.ts";
+import type { PipelineLiveEvent } from "../ui/events.ts";
 import { PipelineError, PipelineStopped, STOPPED_EXIT_CODE } from "./errors.ts";
 
 export { PipelineError, PipelineStopped, STOPPED_EXIT_CODE };
@@ -137,6 +138,8 @@ export interface PipelineOptions {
   /** How often to print a waiting line while a stopping run drains in-flight
    *  calls (default 30 s; tests may shorten it). */
   stopWaitLogMs?: number;
+  /** Live UI hook: receives structured events as the run progresses. */
+  onEvent?: (event: PipelineLiveEvent) => void;
 }
 
 export interface PipelineResult {
@@ -349,6 +352,23 @@ async function fullRun(
       "none";
     save();
     progress(`Recipe v${recipe.recipeVersion} written; covering set committed.`);
+    if (options.onEvent !== undefined) {
+      for (const f of recipe.files) {
+        if (!f.passed) continue;
+        options.onEvent({
+          type: "covering_pass",
+          file: f.from,
+          target: f.to,
+          result: "passed",
+          model: "claude",
+          modelClass: "closed",
+          costDeltaUsd: 0,
+          attempt: 1,
+          firstTry: true,
+        });
+      }
+      options.onEvent({ type: "recipe_version", version: recipe.recipeVersion, ok: true, costDeltaUsd: 0 });
+    }
   }
 
   // ---- 3. Plan: dependency-ordered batches, optional --limit ----
@@ -374,6 +394,7 @@ async function fullRun(
           config,
           control,
           progress,
+          onEvent: options.onEvent,
         }),
       ).catch((err: unknown) => {
         save();
@@ -385,7 +406,17 @@ async function fullRun(
     const failedHere = batch.files.filter((f) => state.files[f]!.status === "failed");
     if (failedHere.length > 0) {
       const repair = await repairFailedFiles(
-        { absRoot, state, teacher: options.teacher, checker, config, save, progress, recheckCandidates },
+        {
+          absRoot,
+          state,
+          teacher: options.teacher,
+          checker,
+          config,
+          save,
+          progress,
+          recheckCandidates,
+          ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
+        },
         failedHere,
       );
       progress(
@@ -401,6 +432,21 @@ async function fullRun(
     if (runTests && config.testEachBatch) {
       batch.test = batchTest(absRoot, config, state.testBaseline ?? undefined, options.testRunner);
       progress(`Tests after batch ${batch.index + 1}: ${batch.test.verdict} (${summarizeTest(batch.test)})`);
+    }
+    if (options.onEvent !== undefined) {
+      options.onEvent({
+        type: "batch_check",
+        batch: batch.index,
+        depth: batch.depth,
+        files: batch.files,
+        ok: batch.projectCheck?.ok ?? true,
+        errorCount: batch.projectCheck?.errorCount ?? 0,
+        test:
+          batch.test === undefined
+            ? null
+            : { verdict: batch.test.verdict, passed: batch.test.passed, failed: batch.test.failed },
+        costDeltaUsd: 0,
+      });
     }
     const records = batch.files.map((f) => state.files[f]!);
     const counts = countStatuses(records);
@@ -435,6 +481,7 @@ async function fullRun(
     state.stopped = `${stillPending.length} file(s) left pending after a timeout or network error. Continue with: lithify resume <repo>`;
     state.done = false;
     save();
+    options.onEvent?.({ type: "run_done", ok: false, costDeltaUsd: 0 });
     return;
   }
   if (runTests && !config.testEachBatch) {
@@ -442,6 +489,7 @@ async function fullRun(
   }
   state.done = true;
   save();
+  options.onEvent?.({ type: "run_done", ok: true, costDeltaUsd: 0 });
 }
 
 /** --repair-only: repair every failed file from earlier batches, then one
@@ -465,7 +513,17 @@ async function repairOnly(
     return;
   }
   const summary = await repairFailedFiles(
-    { absRoot, state, teacher: options.teacher, checker, config: options.config, save, progress, recheckCandidates },
+    {
+      absRoot,
+      state,
+      teacher: options.teacher,
+      checker,
+      config: options.config,
+      save,
+      progress,
+      recheckCandidates,
+      ...(options.onEvent !== undefined ? { onEvent: options.onEvent } : {}),
+    },
     failed,
   );
   projectCheckWithReverts(absRoot, state, failed, checker, save, "needs-human");
@@ -546,9 +604,15 @@ async function migrateFile(
   checker: CheckService,
   student: ModelProvider,
   save: () => void,
-  run: { config: LithifyConfig; control: RunControl; progress: (message: string) => void },
+  run: {
+    config: LithifyConfig;
+    control: RunControl;
+    progress: (message: string) => void;
+    onEvent?: ((event: PipelineLiveEvent) => void) | undefined;
+  },
 ): Promise<void> {
   const { config, control, progress } = run;
+  const emit = run.onEvent ?? (() => {});
   const abs = path.join(absRoot, ...rec.from.split("/"));
   const log = (
     attempt: number,
@@ -634,6 +698,7 @@ async function migrateFile(
     }
     const controller = new AbortController();
     const callId = control.register(rename.to, controller);
+    emit({ type: "student_start", file: rec.from, target: rename.to, attempt: attemptNumber, costDeltaUsd: 0 });
     const started = Date.now();
     let timedOut = false;
     let deadlineTimer: NodeJS.Timeout | undefined;
@@ -692,6 +757,19 @@ async function migrateFile(
         ]);
         save();
         progress(`Pending ${rec.from} -> ${rec.target}: ${message} (left pending; not counted as failed)`);
+        emit({
+          type: "student_result",
+          file: rec.from,
+          target: rec.target,
+          attempt: attemptNumber,
+          result: "error",
+          model: null,
+          modelClass: null,
+          costUsd: null,
+          costDeltaUsd: 0,
+          firstTry: false,
+          reasons: [timedOut ? `timeout: ${message}` : `transient: ${message}`],
+        });
         return;
       }
       // No usable output: the repair asks the teacher for the whole file.
@@ -718,6 +796,19 @@ async function migrateFile(
         continue;
       }
       progress(`Done ${rec.from} -> ${rec.target}: failed (${response?.modelUsed ?? "no reply"}): ${rec.reasons[0] ?? "failed"}`);
+      emit({
+        type: "student_result",
+        file: rec.from,
+        target: rec.target,
+        attempt: attemptNumber,
+        result: "error",
+        model: info?.modelUsed ?? null,
+        modelClass: info?.modelClass ?? null,
+        costUsd: info?.costUsd ?? null,
+        costDeltaUsd: info?.costUsd ?? 0,
+        firstTry: false,
+        reasons: rec.reasons,
+      });
       save();
       return;
     } finally {
@@ -754,6 +845,19 @@ async function migrateFile(
     progress(
       `Done ${rec.from} -> ${rec.target}: failed (${response.modelUsed}, ${formatCallCost(response.costUsd)}): ${rec.reasons[0] ?? "failed"}`,
     );
+    emit({
+      type: "student_result",
+      file: rec.from,
+      target: rename.to,
+      attempt: attemptNumber,
+      result: "failed",
+      model: response.modelUsed,
+      modelClass: response.modelClass ?? null,
+      costUsd: response.costUsd,
+      costDeltaUsd: response.costUsd ?? 0,
+      firstTry: false,
+      reasons: rec.reasons,
+    });
   } else {
     rec.status = "passed";
     rec.firstTry = attemptNumber === 1;
@@ -769,6 +873,19 @@ async function migrateFile(
     progress(
       `Done ${rec.from} -> ${rec.target}: passed (${attemptNumber === 1 ? "first try" : "retry"}, ${response.modelUsed}, ${formatCallCost(response.costUsd)})`,
     );
+    emit({
+      type: "student_result",
+      file: rec.from,
+      target: rename.to,
+      attempt: attemptNumber,
+      result: "passed",
+      model: response.modelUsed,
+      modelClass: response.modelClass ?? null,
+      costUsd: response.costUsd,
+      costDeltaUsd: response.costUsd ?? 0,
+      firstTry: attemptNumber === 1,
+      reasons: [],
+    });
   }
   save();
 }

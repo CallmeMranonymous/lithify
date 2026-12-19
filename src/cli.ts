@@ -27,6 +27,7 @@ import { getProvider } from "./providers/index.ts";
 import { runRecipeStep } from "./recipe/recipe.ts";
 import { readSessionCostsFile, resolveRunPaths, writeReport } from "./report/report.ts";
 import { formatScanSummary, persistScan, scanRepo } from "./scan/scan.ts";
+import { buildStaticSite, startUiServer } from "./ui/server.ts";
 
 interface ParsedArgs {
   command: string | undefined;
@@ -77,8 +78,9 @@ Commands:
   recipe <repo>     Scan plus teacher recipe.
   resume <repo>     Continue after a teacher handoff response was written.
   run <repo>        The full pipeline.
-  replay <dir>      Replay a finished run from .lithify/ logs.
+  replay <dir>      Replay a finished run from .lithify/ logs in the local app.
   report <dir>      Re-print the report.
+  build-site <dir>  Build the public static replay site (no source code).
 
 Options:
   --provider <name> nexus | direct | mock
@@ -147,7 +149,8 @@ export async function main(argv: readonly string[]): Promise<number> {
     case "resume":
     case "run":
     case "replay":
-    case "report": {
+    case "report":
+    case "build-site": {
       const target = positional[0];
       if (target === undefined) {
         process.stderr.write(`Error: ${command} requires a path argument.\n\n`);
@@ -162,8 +165,11 @@ export async function main(argv: readonly string[]): Promise<number> {
       if (command === "report") {
         return runReport(target, parsed.flags);
       }
+      if (command === "build-site") {
+        return runBuildSite(target, parsed.flags);
+      }
       if (command === "replay") {
-        return notImplemented(command, target, parsed.flags);
+        return runReplay(target, parsed.flags);
       }
       const repoRoot = path.resolve(target);
       if (!fs.existsSync(repoRoot)) {
@@ -231,7 +237,10 @@ async function runRun(repoRoot: string, flags: Map<string, string | boolean>): P
       process.stderr.write(`Nothing to repair: there is no Lithify run in ${repoRoot} yet.\n`);
       return 1;
     }
-    return runPipelineCli(repoRoot, configFor(repoRoot, flags, saved), undefined, { repairOnly: true });
+    return runPipelineCli(repoRoot, configFor(repoRoot, flags, saved), undefined, {
+      repairOnly: true,
+      ...(flags.get("ui") === true ? { ui: true, noOpen: flags.get("no-open") === true } : {}),
+    });
   }
   if (existing !== undefined && !existing.done) {
     process.stderr.write(
@@ -244,17 +253,36 @@ async function runRun(repoRoot: string, flags: Map<string, string | boolean>): P
   // A finished run (e.g. a --limit run) continues on the same branch and
   // recipe, attempting only files not planned before — never a new recipe.
   const continueRun = existing !== undefined && existing.done;
-  return runPipelineCli(repoRoot, configFor(repoRoot, flags, saved), limit, { continueRun });
+  return runPipelineCli(repoRoot, configFor(repoRoot, flags, saved), limit, {
+    continueRun,
+    ...(flags.get("ui") === true ? { ui: true, noOpen: flags.get("no-open") === true } : {}),
+  });
 }
 
 async function runPipelineCli(
   repoRoot: string,
   config: ReturnType<typeof configFor>,
   limit: number | undefined,
-  runOptions: { continueRun?: boolean; repairOnly?: boolean } = {},
+  runOptions: { continueRun?: boolean; repairOnly?: boolean; ui?: boolean; noOpen?: boolean } = {},
 ): Promise<number> {
   const teacher = teacherChannelFor(repoRoot, config);
   const student = getProvider(config, { lithifyDir: path.join(repoRoot, ".lithify") });
+  let ui: Awaited<ReturnType<typeof startUiServer>> | undefined;
+  if (runOptions.ui === true) {
+    try {
+      ui = await startUiServer({
+        repoRoot,
+        mode: "live",
+        port: config.uiPort,
+        includeCode: true,
+        openBrowser: runOptions.noOpen !== true,
+      });
+      process.stdout.write(`Lithify live UI: ${ui.url} (Ctrl+C to stop the server)\n`);
+    } catch (err) {
+      process.stderr.write(`Could not start the UI on port ${config.uiPort}: ${err instanceof Error ? err.message : String(err)}\n`);
+      return 1;
+    }
+  }
   try {
     const result = await runPipeline(repoRoot, {
       config,
@@ -264,10 +292,13 @@ async function runPipelineCli(
       ...(runOptions.continueRun === true ? { continueRun: true } : {}),
       ...(runOptions.repairOnly === true ? { repairOnly: true } : {}),
       onProgress: (message) => process.stdout.write(`${message}\n`),
+      ...(ui !== undefined ? { onEvent: (event) => ui.broadcast(event) } : {}),
     });
     process.stdout.write(formatPipelineResult(result));
+    if (ui !== undefined) process.stdout.write(`Live UI still open: ${ui.url}\n`);
     return 0;
   } catch (err) {
+    if (ui !== undefined) await ui.close();
     if (err instanceof TeacherHandoffInterrupt) {
       printHandoffInstructions(err);
       return HANDOFF_EXIT_CODE;
@@ -565,20 +596,77 @@ function runReport(target: string, flags: Map<string, string | boolean>): number
   }
 }
 
-function notImplemented(
-  command: string,
-  target: string,
-  flags: Map<string, string | boolean>,
-): number {
-  const milestone: Record<string, string> = {
-    replay: "milestone 8",
-    report: "milestone 7",
-  };
-  process.stdout.write(
-    `"${command} ${target}" is not implemented yet (planned for ${milestone[command] ?? "a later milestone"}).\n` +
-      `Flags received: ${[...flags.entries()].map(([k, v]) => (v === true ? k : `${k}=${v}`)).join(" ") || "(none)"}\n`,
-  );
-  return 0;
+async function runReplay(target: string, flags: Map<string, string | boolean>): Promise<number> {
+  try {
+    const absTarget = path.resolve(target);
+    const isJsonFile = absTarget.toLowerCase().endsWith(".json") && fs.existsSync(absTarget) && fs.statSync(absTarget).isFile();
+    const sessionFlag = flags.get("session-costs");
+    const sessionCosts = typeof sessionFlag === "string" ? readSessionCostsFile(path.resolve(sessionFlag)) : undefined;
+    const speedFlag = flags.get("speed");
+    const speed = typeof speedFlag === "string" ? Number(speedFlag) : 4;
+    const portFlag = flags.get("port");
+    if (isJsonFile) {
+      const port = typeof portFlag === "string" ? Number(portFlag) : 4319;
+      const ui = await startUiServer({
+        repoRoot: process.cwd(),
+        replayFile: absTarget,
+        mode: "replay",
+        port,
+        speed,
+        includeCode: true,
+        openBrowser: flags.get("no-open") !== true,
+      });
+      process.stdout.write(
+        `Replaying ${absTarget} at ${ui.url} (speed ${speed}×; the app has play/pause, 1×/4×/16× and a scrubber).\n` +
+          "Press Ctrl+C to stop.\n",
+      );
+      return 0;
+    }
+    const paths = resolveRunPaths(target);
+    const config = loadTargetConfig(paths.repoRoot);
+    const port = typeof portFlag === "string" ? Number(portFlag) : config.uiPort;
+    const ui = await startUiServer({
+      repoRoot: paths.repoRoot,
+      mode: "replay",
+      port,
+      speed,
+      includeCode: true,
+      openBrowser: flags.get("no-open") !== true,
+      ...(sessionCosts !== undefined ? { sessionCosts } : {}),
+    });
+    process.stdout.write(
+      `Replaying ${paths.repoRoot} at ${ui.url} (speed ${speed}×; the app has play/pause, 1×/4×/16× and a scrubber).\n` +
+        "Press Ctrl+C to stop.\n",
+    );
+    return 0;
+  } catch (err) {
+    process.stderr.write(`Replay failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
+}
+
+function runBuildSite(target: string, flags: Map<string, string | boolean>): number {
+  try {
+    const paths = resolveRunPaths(target);
+    const sessionFlag = flags.get("session-costs");
+    const sessionCosts = typeof sessionFlag === "string" ? readSessionCostsFile(path.resolve(sessionFlag)) : undefined;
+    const outFlag = flags.get("out");
+    const outDir = typeof outFlag === "string" ? path.resolve(outFlag) : path.resolve("site");
+    const result = buildStaticSite({
+      repoRoot: paths.repoRoot,
+      outDir,
+      ...(sessionCosts !== undefined ? { sessionCosts } : {}),
+    });
+    process.stdout.write(
+      `Public static replay site written to ${result.outDir}\n` +
+        `  ${result.data.meta.totalFiles} files, ${result.data.timeline.length} events; no source code, no recipe text, no diagnostics with code.\n` +
+        `  Open ${path.join(result.outDir, "index.html")} (works offline).\n`,
+    );
+    return 0;
+  } catch (err) {
+    process.stderr.write(`build-site failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
+  }
 }
 
 /**
@@ -641,6 +729,12 @@ function validateFlags(flags: Map<string, string | boolean>): string | undefined
       if (typeof value !== "string" || !/^\d+$/.test(value) || Number(value) < 1) {
         return `--${numericFlag} must be a positive integer (got ${JSON.stringify(value)}).`;
       }
+    }
+  }
+  const port = flags.get("port");
+  if (port !== undefined) {
+    if (typeof port !== "string" || !/^\d+$/.test(port) || Number(port) > 65535) {
+      return `--port must be a port number 0-65535 (got ${JSON.stringify(port)}).`;
     }
   }
   return undefined;

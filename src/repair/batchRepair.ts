@@ -18,6 +18,7 @@ import type { BatchRepairInput } from "../prompts/batchRepair.ts";
 import { currentRecipe, learnRules } from "../recipe/learn.ts";
 import { recordRuntimeChecks } from "../recipe/recipe.ts";
 import { migratedImports } from "../apply/migratedImports.ts";
+import type { PipelineLiveEvent } from "../ui/events.ts";
 import { appendAttempt, readCandidate, saveCandidate } from "../pipeline/state.ts";
 import type { FileRecord, PipelineState } from "../pipeline/state.ts";
 
@@ -38,6 +39,8 @@ export interface RepairContext {
   progress: (message: string) => void;
   /** Resume: recheck saved failed candidates before any repair request. */
   recheckCandidates?: boolean;
+  /** Live UI hook. */
+  onEvent?: (event: PipelineLiveEvent) => void;
 }
 
 export interface RepairSummary {
@@ -128,6 +131,15 @@ export async function repairFailedFiles(ctx: RepairContext, froms: readonly stri
         const input = inputs[i]!;
         const round = (rec.repairRounds ?? 0) + 1;
         rec.initialReasons ??= [...rec.reasons];
+        ctx.onEvent?.({
+          type: "teacher_start",
+          file: rec.from,
+          target: rec.target,
+          round,
+          model: reply.modelUsed,
+          modelClass: classifyModel(reply.modelUsed),
+          costDeltaUsd: 0,
+        });
         const result = applyRepair(ctx, rec, input, reply, recipeVersion);
         rec.repairRounds = round;
         if (result === "repaired") {
@@ -149,6 +161,19 @@ export async function repairFailedFiles(ctx: RepairContext, froms: readonly stri
             rec.status === "repaired" ? "repaired" : rec.status === "needs-human" ? "needs-human" : "failed"
           } (teacher ${reply.modelUsed})`,
         );
+        ctx.onEvent?.({
+          type: "teacher_result",
+          file: rec.from,
+          target: rec.target,
+          round,
+          result: rec.status === "repaired" ? "repaired" : rec.status === "needs-human" ? "needs-human" : "failed",
+          model: reply.modelUsed,
+          modelClass: classifyModel(reply.modelUsed),
+          costUsd: i === 0 ? reply.costUsd : null,
+          costDeltaUsd: i === 0 ? reply.costUsd ?? 0 : 0,
+          reasons: rec.reasons,
+          ...(reply.requestId !== undefined ? { requestId: reply.requestId } : {}),
+        });
         appendAttempt(ctx.absRoot, {
           timestamp: new Date().toISOString(),
           file: rec.from,
@@ -172,6 +197,17 @@ export async function repairFailedFiles(ctx: RepairContext, froms: readonly stri
       }
 
       const learned = learnRules(ctx.absRoot, reply.ruleProposals, passedHere, ctx.config);
+      for (const d of learned.decisions) {
+        if (d.outcome !== "added") continue;
+        ctx.onEvent?.({
+          type: "rule_learned",
+          rule: d.rule,
+          ...(d.version !== undefined ? { version: d.version } : {}),
+          taughtBy: d.taughtBy,
+          ...(d.taughtBy[0] !== undefined ? { file: d.taughtBy[0] } : {}),
+          costDeltaUsd: 0,
+        });
+      }
       const added = learned.decisions.filter((d) => d.outcome === "added").length;
       summary.rulesAdded += added;
       if (learned.newVersion !== undefined) {

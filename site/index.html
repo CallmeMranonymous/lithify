@@ -1,0 +1,110 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Lithify — strict TypeScript migration</title>
+<link rel="stylesheet" href="./fonts.css">
+<link rel="stylesheet" href="./style.css">
+</head>
+<body>
+<div id="app">
+  <header id="topbar">
+    <div class="brand">
+      <svg class="brand-mark" width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+        <path d="M9 1 L17 9 L9 17 L1 9 Z" fill="#ECE8DF"/>
+      </svg>
+      <div class="brand-text">
+        <div class="brand-name">LITHIFY</div>
+        <div class="brand-sub" id="brand-sub">replay</div>
+      </div>
+    </div>
+    <div class="strip" id="strip">
+      <div class="metric cost-split">
+        <span class="label">RUNNING COST</span>
+        <span class="split-values">
+          <span class="split-item"><span class="swatch swatch-open"></span><span class="label-inline">OPEN</span> <span class="num num-sm teal" id="cost-open">$0.0000</span></span>
+          <span class="split-item"><span class="swatch swatch-claude"></span><span class="label-inline">CLAUDE</span> <span class="num num-sm amber" id="cost-claude">$0.0000</span></span>
+        </span>
+      </div>
+      <div class="metric">
+        <span class="label">ALL-CLAUDE <span class="label-tag">ESTIMATE</span></span>
+        <span class="num num-sm" id="cost-estimate">$0.0000</span>
+      </div>
+      <div class="metric">
+        <span class="label">FILES DONE</span>
+        <span class="num num-sm"><span id="files-done">0</span><span class="num-dim">/<span id="files-total">0</span></span></span>
+      </div>
+      <div class="metric">
+        <span class="label">ESCAPE HATCHES</span>
+        <span class="num num-sm" id="escape-count">0</span>
+      </div>
+      <div class="metric metric-spark">
+        <span class="label">FIRST-TRY / BATCH</span>
+        <svg id="spark" width="132" height="24" viewBox="0 0 132 24" aria-label="first-try pass rate per batch"></svg>
+      </div>
+    </div>
+  </header>
+
+  <main id="main">
+    <section id="map-panel" aria-label="Dependency map">
+      <div class="panel-head">
+        <span class="label">DEPENDENCY MAP</span>
+        <span class="label map-meta" id="map-meta"></span>
+      </div>
+      <div id="map-wrap">
+        <svg id="map" role="img" aria-label="Files laid out in batch columns with import edges"></svg>
+      </div>
+      <div id="legend" aria-label="Legend">
+        <span class="legend-item"><svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4.5" fill="none" stroke="#8A877E" stroke-width="1" stroke-dasharray="2 2"/></svg>pending (loose JS)</span>
+        <span class="legend-item"><svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4.5" fill="none" stroke="#ECE8DF" stroke-width="1.2"/></svg>converting</span>
+        <span class="legend-item"><svg width="14" height="14" viewBox="0 0 14 14"><path d="M7 1.5 L12.5 7 L7 12.5 L1.5 7 Z" fill="#4FD1B8"/></svg>passed · open model</span>
+        <span class="legend-item"><svg width="14" height="14" viewBox="0 0 14 14"><path d="M7 1.5 L12.5 7 L7 12.5 L1.5 7 Z" fill="#F0A64A"/></svg>passed · Claude</span>
+        <span class="legend-item"><svg width="14" height="14" viewBox="0 0 14 14"><circle cx="7" cy="7" r="4.5" fill="none" stroke="#F0A64A" stroke-width="1.2" stroke-dasharray="3 2"/></svg>repairing</span>
+        <span class="legend-item"><svg width="14" height="14" viewBox="0 0 14 14"><path d="M7 1.5 L12.5 7 L7 12.5 L1.5 7 Z" fill="#E5484D"/></svg>needs human</span>
+      </div>
+      <svg id="rule-link-overlay" aria-hidden="true"></svg>
+    </section>
+
+    <aside id="side-panel" aria-label="Recipe and verification">
+      <div id="recipe-view">
+        <div class="side-head">
+          <span class="label">RECIPE</span>
+          <span class="label side-meta" id="recipe-meta">v0 · 0 rules</span>
+        </div>
+        <div class="verify-block" id="verify-block">
+          <div class="side-head"><span class="label">VERIFICATION</span></div>
+          <div id="verify-current" class="verify-row"></div>
+          <div id="verify-tests" class="verify-row"></div>
+          <div id="verify-final" class="verify-row verify-final"></div>
+        </div>
+        <div class="rule-list-head"><span class="label">LEARNED RULES</span><span class="label" id="learned-count">0</span></div>
+        <ol id="learned-rules" class="learned-rules"></ol>
+        <div id="recipe-text" class="recipe-text"></div>
+      </div>
+      <div id="file-view" hidden>
+        <button id="file-close" class="text-button" type="button">← RECIPE</button>
+        <div id="file-content"></div>
+      </div>
+    </aside>
+  </main>
+
+  <footer id="timeline" aria-label="Replay timeline">
+    <button id="play-button" class="timeline-button" type="button">PLAY</button>
+    <div class="speed-group" role="group" aria-label="Replay speed">
+      <button class="speed-button" data-speed="1" type="button">1×</button>
+      <button class="speed-button" data-speed="4" type="button">4×</button>
+      <button class="speed-button" data-speed="16" type="button">16×</button>
+    </div>
+    <div id="scrubber">
+      <svg id="ticks" height="34" aria-label="Event timeline"></svg>
+      <div id="playhead"></div>
+    </div>
+    <div id="clock" class="clock">0:00 / 0:00</div>
+  </footer>
+</div>
+<script src="./vendor/d3.min.js"></script>
+<script src="./replay.js"></script>
+<script src="./app.js"></script>
+</body>
+</html>

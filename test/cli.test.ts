@@ -72,8 +72,10 @@ describe("main: flag validation", () => {
   });
 
   it("accepts --provider=mock in the inline form", async () => {
-    expect(await main(["replay", "repo", "--provider=mock"])).toBe(0);
-    expect(stdout).toContain("provider=mock");
+    expect(parseArgs(["run", "repo", "--provider=mock"]).flags.get("provider")).toBe("mock");
+    // replay on a path with no run fails cleanly (and never hangs on a server).
+    expect(await main(["replay", "no-such-run-dir", "--provider=mock", "--no-open"])).toBe(1);
+    expect(stderr).toContain("Replay failed");
   });
 
   it("rejects an invalid --teacher value", async () => {
@@ -82,8 +84,7 @@ describe("main: flag validation", () => {
   });
 
   it("accepts --teacher handoff", async () => {
-    expect(await main(["replay", "repo", "--teacher", "handoff"])).toBe(0);
-    expect(stdout).toContain("teacher=handoff");
+    expect(parseArgs(["run", "repo", "--teacher", "handoff"]).flags.get("teacher")).toBe("handoff");
   });
 
   it("rejects a non-numeric --limit", async () => {
@@ -108,9 +109,11 @@ describe("main: --measure-baseline is a plain flag", () => {
     expect(parsed.command).toBe("run");
     expect(parsed.positional).toEqual(["fixtures/demo-js"]);
     expect(parsed.flags.get("measure-baseline")).toBe(true);
-    // And end-to-end through main: the repo path is still the target.
-    expect(await main(["replay", "fixtures/demo-js", "--measure-baseline"])).toBe(0);
-    expect(stdout).toContain('"replay fixtures/demo-js"');
+    // And end-to-end through main: the repo path is still the target (the
+    // fixture has no finished run, so replay reports that instead of parsing
+    // the flag as a path).
+    expect(await main(["replay", "fixtures/demo-js", "--measure-baseline", "--no-open"])).toBe(1);
+    expect(stderr).toContain("No Lithify run found");
   });
 
   it("sample size comes from config, not from a flag value", async () => {
@@ -163,9 +166,9 @@ describe("main: commands", () => {
     }
   });
 
-  it("replay prints a not-yet-implemented notice for its milestone", async () => {
-    expect(await main(["replay", "some/repo", "--provider", "mock"])).toBe(0);
-    expect(stdout).toContain("milestone 8");
+  it("replay fails cleanly on a path with no run", async () => {
+    expect(await main(["replay", "some/repo", "--provider", "mock", "--no-open"])).toBe(1);
+    expect(stderr).toContain("Replay failed");
   });
 });
 

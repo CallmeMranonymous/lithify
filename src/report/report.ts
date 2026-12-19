@@ -303,9 +303,11 @@ export function buildReport(options: ReportOptions): Report {
   }
   const recheckedAccepted = studentRecords.filter((r) => r.rechecked?.accepted === true);
   if (recheckedAccepted.length > 0) {
+    const firstTryRechecked = recheckedAccepted.filter(isFirstTry).length;
     notes.push(
       `${recheckedAccepted.length} file(s) were accepted on resume by rechecking a saved version with no model call ` +
-        `(${recheckedAccepted.map((r) => r.from).join(", ")}); they are counted as passed-on-retry, not first-try.`,
+        `(${recheckedAccepted.map((r) => r.from).join(", ")}); counted as first-try: ${firstTryRechecked}, ` +
+        `passed-on-retry: ${recheckedAccepted.length - firstTryRechecked}.`,
     );
   }
   if (studentRecords.some((r) => r.status === "repaired" && (r.repairRounds ?? 0) > 1)) {
