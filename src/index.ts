@@ -237,3 +237,22 @@ export type {
   ParseTeacherResponseResult,
   TeacherFileBlock,
 } from "./providers/teacherResponse.ts";
+
+export {
+  buildReport,
+  parseSessionCosts,
+  readSessionCostsFile,
+  renderReportMarkdown,
+  resolveRunPaths,
+  writeReport,
+} from "./report/report.ts";
+export type {
+  BatchSummary,
+  FileSummary,
+  ModelCallSummary,
+  Report,
+  ReportOptions,
+  SessionCostEntry,
+  SessionCosts,
+  WriteReportResult,
+} from "./report/report.ts";

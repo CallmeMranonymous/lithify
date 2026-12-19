@@ -25,6 +25,7 @@ import { createApiTeacherChannel } from "./providers/teacher.ts";
 import type { TeacherChannel } from "./providers/teacher.ts";
 import { getProvider } from "./providers/index.ts";
 import { runRecipeStep } from "./recipe/recipe.ts";
+import { readSessionCostsFile, resolveRunPaths, writeReport } from "./report/report.ts";
 import { formatScanSummary, persistScan, scanRepo } from "./scan/scan.ts";
 
 interface ParsedArgs {
@@ -43,6 +44,10 @@ const KNOWN_FLAGS: ReadonlySet<string> = new Set([
   "measure-baseline",
   "repair-only",
   "speed",
+  "out",
+  "session-costs",
+  "port",
+  "no-open",
   "version",
   "help",
 ]);
@@ -50,7 +55,15 @@ const KNOWN_FLAGS: ReadonlySet<string> = new Set([
 /** Flags that consume the next argument as their value. `--measure-baseline`
  * is deliberately NOT here: it is a plain on/off flag whose sample size comes
  * from config, so it can never swallow the repo path. */
-const VALUE_FLAGS: ReadonlySet<string> = new Set(["provider", "teacher", "limit", "speed"]);
+const VALUE_FLAGS: ReadonlySet<string> = new Set([
+  "provider",
+  "teacher",
+  "limit",
+  "speed",
+  "out",
+  "session-costs",
+  "port",
+]);
 
 const PROVIDERS: readonly ProviderName[] = ["nexus", "direct", "mock"];
 const TEACHER_MODES: readonly TeacherMode[] = ["api", "handoff"];
@@ -80,6 +93,11 @@ Options:
                     no student calls.
   --measure-baseline  Estimate an all-teacher cost from a sample (sample size
                       comes from config.baselineSampleSize)
+  --out <dir>       Write report.json + LITHIFY_REPORT.md (or a static site) to dir
+  --session-costs <file>
+                    User-entered Claude session costs per teacher request (report)
+  --port <n>        Port for the UI server (default config.uiPort = 4319)
+  --no-open         Do not open a browser (replay / --ui)
   --speed <n>       Replay speed multiplier (replay only)
   --version         Print the version
   --help            Print this help
@@ -141,7 +159,10 @@ export async function main(argv: readonly string[]): Promise<number> {
         process.stderr.write(USAGE);
         return 1;
       }
-      if (command === "replay" || command === "report") {
+      if (command === "report") {
+        return runReport(target, parsed.flags);
+      }
+      if (command === "replay") {
         return notImplemented(command, target, parsed.flags);
       }
       const repoRoot = path.resolve(target);
@@ -503,6 +524,44 @@ function readRunState(repoRoot: string): RunState | undefined {
     return JSON.parse(fs.readFileSync(file, "utf8")) as RunState;
   } catch {
     return undefined;
+  }
+}
+
+function runReport(target: string, flags: Map<string, string | boolean>): number {
+  try {
+    const paths = resolveRunPaths(target);
+    const sessionFlag = flags.get("session-costs");
+    const sessionCosts = typeof sessionFlag === "string" ? readSessionCostsFile(path.resolve(sessionFlag)) : undefined;
+    const outFlag = flags.get("out");
+    const outDir = typeof outFlag === "string" ? path.resolve(outFlag) : undefined;
+    const result = writeReport({
+      repoRoot: paths.repoRoot,
+      ...(sessionCosts !== undefined ? { sessionCosts } : {}),
+      ...(outDir !== undefined ? { outDir } : {}),
+    });
+    const r = result.report;
+    process.stdout.write(
+      [
+        `Report for ${r.repo.name} (${r.repo.branch}):`,
+        `  files: ${r.files.total} (${r.files.covering} covering + ${r.files.student} student) — ` +
+          `${r.files.passedFirstTry} first-try, ${r.files.passedOnRetry} on retry, ${r.files.repaired} repaired, ` +
+          `${r.files.needsHuman} needs-human` +
+          (r.files.pending > 0 ? `, ${r.files.pending} pending` : ""),
+        `  escape hatches: ${r.escapeHatches.count}; as never workarounds: ${r.typeWorkarounds.count} in ${r.typeWorkarounds.files.length} file(s)`,
+        `  tests: ${r.tests.final?.passed ?? "?"} passing, ${r.tests.final?.failed ?? "?"} failing`,
+        `  student API: $${r.costs.studentApi.usd.toFixed(4)}; teacher estimate: $${r.costs.teacherEstimate.usd.toFixed(4)}; ` +
+          `API-equivalent total: $${r.costs.lithifyApiEquivalent.usd.toFixed(4)}`,
+        `  all-teacher estimate: $${r.costs.allTeacherEstimate.usd.toFixed(4)} (estimate) — ${r.costs.allTeacherEstimate.comparison}`,
+        `  session costs: $${r.costs.sessionCosts.knownUsd.toFixed(2)} known — ${r.costs.sessionCosts.complete ? "complete" : "INCOMPLETE"}`,
+        `Wrote ${result.reportJsonPath}`,
+        `Wrote ${result.reportMarkdownPath}`,
+        "",
+      ].join("\n"),
+    );
+    return 0;
+  } catch (err) {
+    process.stderr.write(`Report failed: ${err instanceof Error ? err.message : String(err)}\n`);
+    return 1;
   }
 }
 
