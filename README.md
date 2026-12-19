@@ -2,6 +2,8 @@
 
 **Lithify turns loose JavaScript into solid TypeScript.**
 
+Live replay: https://callmemranonymous.github.io/lithify/
+
 Lithify migrates a JavaScript codebase to strict TypeScript automatically. Claude writes a repository-specific migration recipe once from a small covering set of files; cheap open models (through Nexus Auto) apply that recipe to every remaining file; the TypeScript compiler API checks every result for zero errors and zero escape hatches; and failures get a targeted teacher repair that feeds new rules back into the recipe. Everything happens on a new git branch in your repo, one commit per batch, with a resumable `.lithify/` state directory and a deterministic replay app.
 
 ![Lithify dependency map and recipe panel (public replay of the validator.js run)](docs/screenshots/map.png)
