@@ -159,6 +159,21 @@ export class CostLimitError extends Error {
   override name = "CostLimitError";
 }
 
+/**
+ * A call that failed without a usable reply because of the transport:
+ * timeout, network failure, or cancellation (the run stopped, or the attempt
+ * deadline fired). The pipeline leaves such files pending instead of failed.
+ */
+export class TransientCallError extends Error {
+  override name = "TransientCallError";
+  constructor(
+    message: string,
+    readonly kind: "timeout" | "network" | "cancelled",
+  ) {
+    super(message);
+  }
+}
+
 /** Anthropic credit balance too low: report clearly, never retry. */
 export class CreditError extends Error {
   override name = "CreditError";
@@ -195,6 +210,8 @@ export interface HttpOptions {
   sleep?: ((ms: number) => Promise<void>) | undefined;
   /** Values scrubbed from every error message (API keys). */
   secrets?: readonly string[];
+  /** Aborts the request (run stopping or per-attempt deadline). */
+  signal?: AbortSignal | undefined;
 }
 
 const RETRY_AFTER_CAP_MS = 30_000;
@@ -212,19 +229,39 @@ export async function postJson(
 
   let lastError: Error | undefined;
   const attempts = 1 + Math.max(0, retry.maxRetries);
+  const signal = options.signal;
+  const aborted = (): boolean => signal?.aborted === true;
   for (let attempt = 0; attempt < attempts; attempt++) {
+    if (aborted()) {
+      throw new TransientCallError("Model call was cancelled.", "cancelled");
+    }
     let response: HttpResponse;
     try {
       response = await fetchImpl(url, {
         method: "POST",
         headers,
         body: JSON.stringify(body),
+        ...(signal !== undefined ? { signal } : {}),
       });
     } catch (err) {
-      // Network failure: retryable, but the message may contain a key.
-      lastError = new Error(redact(errorMessage(err), secrets));
+      if (aborted()) {
+        throw new TransientCallError("Model call was cancelled.", "cancelled");
+      }
+      const timedOut = err instanceof TransientCallError && err.kind === "timeout";
+      // Network failure or a per-request timeout: retryable, but the message
+      // may contain a key. Cancellation is never retried.
+      if (err instanceof TransientCallError && err.kind === "cancelled") {
+        throw new TransientCallError(redact(err.message, secrets), "cancelled");
+      }
+      lastError = new TransientCallError(
+        redact(errorMessage(err), secrets),
+        timedOut ? "timeout" : "network",
+      );
       if (attempt + 1 < attempts) {
         await sleep(backoffDelayMs(retry, attempt, undefined));
+        if (aborted()) {
+          throw new TransientCallError("Model call was cancelled.", "cancelled");
+        }
         continue;
       }
       throw lastError;
@@ -307,16 +344,41 @@ function errorMessage(err: unknown): string {
 function defaultFetch(timeoutMs?: number): FetchLike {
   return async (url, init) => {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), timeoutMs ?? 120_000);
+    let timedOut = false;
+    const limit = timeoutMs ?? 120_000;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, limit);
+    const external = init.signal;
+    const onExternalAbort = (): void => controller.abort();
+    if (external !== undefined) {
+      if (external.aborted) controller.abort();
+      else external.addEventListener("abort", onExternalAbort, { once: true });
+    }
     try {
-      const response = await fetch(url, { ...init, signal: controller.signal });
+      const response = await fetch(url, {
+        method: init.method,
+        headers: init.headers,
+        body: init.body,
+        signal: controller.signal,
+      });
       const headers: Record<string, string> = {};
       response.headers.forEach((value, name) => {
         headers[name.toLowerCase()] = value;
       });
       return { status: response.status, headers, text: await response.text() };
+    } catch (err) {
+      if (external?.aborted === true) {
+        throw new TransientCallError("Model call was cancelled.", "cancelled");
+      }
+      if (timedOut) {
+        throw new TransientCallError(`Model call timed out after ${limit}ms.`, "timeout");
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
+      external?.removeEventListener("abort", onExternalAbort);
     }
   };
 }

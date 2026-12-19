@@ -144,6 +144,11 @@ export async function repairFailedFiles(ctx: RepairContext, froms: readonly stri
           ];
           summary.needsHuman.push(rec.from);
         }
+        ctx.progress(
+          `Done ${rec.from} -> ${rec.target}: ${
+            rec.status === "repaired" ? "repaired" : rec.status === "needs-human" ? "needs-human" : "failed"
+          } (teacher ${reply.modelUsed})`,
+        );
         appendAttempt(ctx.absRoot, {
           timestamp: new Date().toISOString(),
           file: rec.from,

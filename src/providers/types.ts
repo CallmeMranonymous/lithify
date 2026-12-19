@@ -12,6 +12,8 @@ export interface CompleteRequest {
   maxTokens: number;
   /** Target-repo files this call is for (logged in calls.jsonl). */
   files?: readonly string[];
+  /** Aborts the call (run stopping, or the per-attempt deadline). */
+  signal?: AbortSignal | undefined;
 }
 
 export interface CompleteResponse {

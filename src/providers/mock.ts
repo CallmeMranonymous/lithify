@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import type { LithifyConfig } from "../config.ts";
 import { computeCost, estimateTokens } from "./cost.ts";
 import { appendCall, fileFields } from "./call-log.ts";
+import { TransientCallError } from "./http.ts";
 import { classifyModel } from "./models.ts";
 import type { CompleteRequest, CompleteResponse, ModelProvider } from "./types.ts";
 
@@ -32,6 +33,9 @@ export function createMockProvider(
   return {
     name: "mock",
     async complete(req: CompleteRequest): Promise<CompleteResponse> {
+      if (req.signal?.aborted === true) {
+        throw new TransientCallError("Model call was cancelled.", "cancelled");
+      }
       const startedAt = Date.now();
       const modelUsed =
         req.role === "teacher" ? config.models.mockTeacher : config.models.mockStudent;

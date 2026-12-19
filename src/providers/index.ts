@@ -80,9 +80,11 @@ export {
   parseUsageLimit,
   postJson,
   redact,
+  TransientCallError,
   USAGE_LIMIT_CODE,
   UsageLimitError,
   usageLimitMessage,
 } from "./http.ts";
 export type { FetchLike, HttpOptions, HttpResponse } from "./http.ts";
-export { CostTracker } from "./tracker.ts";
+export { CostTracker, estimateCallCostUsd } from "./tracker.ts";
+export type { ObservedUsage } from "./tracker.ts";

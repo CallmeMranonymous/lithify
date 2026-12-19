@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import ts from "typescript";
-import { findEscapeHatches, strictnessScore } from "./escapeHatches.ts";
-import type { EscapeHatch } from "./escapeHatches.ts";
+import { findEscapeHatches, findTypeWorkarounds, strictnessScore } from "./escapeHatches.ts";
+import type { EscapeHatch, TypeWorkaround } from "./escapeHatches.ts";
 import { detectRepoKind } from "./repoKind.ts";
 import { loadCheckProject } from "./tsconfig.ts";
 
@@ -32,6 +32,9 @@ export interface CheckResult {
   escapeHatchCount: number;
   /** 0–100, averaged over the changed files (100 = no escape hatches). */
   strictnessScore: number;
+  /** `as never` type workarounds in the changed files (reported, not failing). */
+  typeWorkarounds: TypeWorkaround[];
+  typeWorkaroundCount: number;
 }
 
 /**
@@ -322,6 +325,7 @@ export class CheckService {
     // contents come through the script cache, so a changed file that was
     // already read for the check is not read again.
     const escapeHatches: EscapeHatch[] = [];
+    const typeWorkarounds: TypeWorkaround[] = [];
     const perFileScore: number[] = [];
     for (const abs of changedAbs) {
       const cached = this.scripts.get(abs);
@@ -331,6 +335,7 @@ export class CheckService {
       }
       const hatches = findEscapeHatches(abs, cached.content);
       escapeHatches.push(...hatches);
+      typeWorkarounds.push(...findTypeWorkarounds(abs, cached.content));
       perFileScore.push(strictnessScore(hatches.length));
     }
     const score =
@@ -348,6 +353,8 @@ export class CheckService {
       escapeHatches,
       escapeHatchCount: escapeHatches.length,
       strictnessScore: score,
+      typeWorkarounds,
+      typeWorkaroundCount: typeWorkarounds.length,
     };
   }
 

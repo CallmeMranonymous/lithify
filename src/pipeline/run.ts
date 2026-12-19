@@ -13,7 +13,13 @@ import { classifyTestResult, detectTestCommand, runTestCommand } from "../check/
 import type { CommandRunner, TestRunResult } from "../check/testRunner.ts";
 import { setupTsconfig } from "../check/tsconfig.ts";
 import type { LithifyConfig } from "../config.ts";
-import { CostLimitError, HttpError, TruncatedResponseError, UsageLimitError } from "../providers/http.ts";
+import {
+  CostLimitError,
+  HttpError,
+  TransientCallError,
+  TruncatedResponseError,
+  UsageLimitError,
+} from "../providers/http.ts";
 import type { TruncatedCallInfo } from "../providers/http.ts";
 import { MAX_MAX_TOKENS, scaledMaxTokens } from "../providers/teacher.ts";
 import type { TeacherChannel } from "../providers/teacher.ts";
@@ -30,6 +36,85 @@ import type { BatchRecord, BatchTestResult, FileRecord, PipelineState } from "./
 import { PipelineError, PipelineStopped, STOPPED_EXIT_CODE } from "./errors.ts";
 
 export { PipelineError, PipelineStopped, STOPPED_EXIT_CODE };
+
+/** Interval between "Waiting for N in-flight call(s)" lines while stopping. */
+export const STOP_WAIT_LOG_MS = 30_000;
+
+/**
+ * Coordinates stopping a run with calls in flight: says why at once, cancels
+ * the calls by aborting their signals and names them, and prints a waiting
+ * line every `waitLogMs` for any call that has not settled yet.
+ */
+export class RunControl {
+  private readonly inflight = new Map<number, { file: string; controller: AbortController }>();
+  private nextId = 1;
+  private stopError: PipelineStopped | undefined;
+  private waitTimer: NodeJS.Timeout | undefined;
+
+  constructor(
+    private readonly progress: (message: string) => void,
+    private readonly waitLogMs: number = STOP_WAIT_LOG_MS,
+  ) {}
+
+  get stopping(): boolean {
+    return this.stopError !== undefined;
+  }
+
+  get stopFailure(): PipelineStopped | undefined {
+    return this.stopError;
+  }
+
+  register(file: string, controller: AbortController): number {
+    const id = this.nextId++;
+    this.inflight.set(id, { file, controller });
+    if (this.stopError !== undefined) controller.abort();
+    return id;
+  }
+
+  unregister(id: number): void {
+    this.inflight.delete(id);
+    if (this.inflight.size === 0) this.clearTimer();
+  }
+
+  private names(): string[] {
+    return [...this.inflight.values()].map((call) => call.file);
+  }
+
+  /** Record why the run is stopping; first call wins. Returns the error. */
+  stop(err: PipelineStopped): PipelineStopped {
+    if (this.stopError === undefined) {
+      this.stopError = err;
+      const names = this.names();
+      this.progress(`Stopping: ${err.message}`);
+      if (names.length > 0) {
+        this.progress(`Cancelling ${names.length} in-flight call(s): ${names.join(", ")}`);
+        for (const call of this.inflight.values()) call.controller.abort();
+        this.startTimer();
+      }
+    }
+    return this.stopError;
+  }
+
+  private startTimer(): void {
+    if (this.waitTimer !== undefined) return;
+    this.waitTimer = setInterval(() => {
+      const names = this.names();
+      if (names.length === 0) {
+        this.clearTimer();
+        return;
+      }
+      this.progress(`Waiting for ${names.length} in-flight call(s): ${names.join(", ")}`);
+    }, this.waitLogMs);
+    this.waitTimer.unref?.();
+  }
+
+  private clearTimer(): void {
+    if (this.waitTimer !== undefined) {
+      clearInterval(this.waitTimer);
+      this.waitTimer = undefined;
+    }
+  }
+}
 
 export interface PipelineOptions {
   config: LithifyConfig;
@@ -49,6 +134,9 @@ export interface PipelineOptions {
   testRunner?: CommandRunner;
   now?: () => Date;
   onProgress?: (message: string) => void;
+  /** How often to print a waiting line while a stopping run drains in-flight
+   *  calls (default 30 s; tests may shorten it). */
+  stopWaitLogMs?: number;
 }
 
 export interface PipelineResult {
@@ -227,6 +315,7 @@ async function fullRun(
   recheckCandidates: boolean,
 ): Promise<void> {
   const { config } = options;
+  const control = new RunControl(progress, options.stopWaitLogMs ?? STOP_WAIT_LOG_MS);
 
   // ---- 1. TypeScript setup (one commit) ----
   if (state.setupCommit === undefined) {
@@ -281,7 +370,11 @@ async function fullRun(
     if (pending.length > 0) {
       progress(`Batch ${batch.index + 1}/${state.plan.batches.length} (depth ${batch.depth}): ${pending.length} file(s), recipe v${recipe.version}.`);
       await runPool(pending, config.concurrency, (from) =>
-        migrateFile(absRoot, state, state.files[from]!, recipe, checker, options.student, save),
+        migrateFile(absRoot, state, state.files[from]!, recipe, checker, options.student, save, {
+          config,
+          control,
+          progress,
+        }),
       ).catch((err: unknown) => {
         save();
         throw err;
@@ -313,13 +406,16 @@ async function fullRun(
     const counts = countStatuses(records);
     const firstTry = records.filter(isFirstTry).length;
     const onRetry = records.filter((r) => r.status === "passed" && !isFirstTry(r)).length;
-    batch.committed =
-      commitAll(
-        absRoot,
-        `lithify: batch ${batch.index + 1}/${state.plan.batches.length} (depth ${batch.depth}): ` +
-          `${firstTry} first-try${onRetry > 0 ? `, ${onRetry} passed on retry` : ""}, ` +
-          `${counts.repaired} repaired, ${counts["needs-human"]} needs-human`,
-      ) ?? "none";
+    const pendingLeft = records.filter((r) => r.status === "pending");
+    const commit = commitAll(
+      absRoot,
+      `lithify: batch ${batch.index + 1}/${state.plan.batches.length} (depth ${batch.depth}): ` +
+        `${firstTry} first-try${onRetry > 0 ? `, ${onRetry} passed on retry` : ""}, ` +
+        `${counts.repaired} repaired, ${counts["needs-human"]} needs-human`,
+    );
+    // A batch with files left pending (timeout / network error) stays open so
+    // `lithify resume` retries them; passed files were still committed.
+    if (pendingLeft.length === 0) batch.committed = commit ?? "none";
     for (const from of batch.files) {
       delete state.files[from]!.originalB64;
       delete state.files[from]!.writtenHash;
@@ -334,6 +430,13 @@ async function fullRun(
     errorCount: final.diagnostics.length + final.escapeHatchCount,
     filesWithErrors: [...new Set(final.diagnostics.map((d) => d.file))].sort(),
   };
+  const stillPending = Object.values(state.files).filter((r) => r.status === "pending");
+  if (stillPending.length > 0) {
+    state.stopped = `${stillPending.length} file(s) left pending after a timeout or network error. Continue with: lithify resume <repo>`;
+    state.done = false;
+    save();
+    return;
+  }
   if (runTests && !config.testEachBatch) {
     state.finalTest = batchTest(absRoot, config, state.testBaseline ?? undefined, options.testRunner);
   }
@@ -443,7 +546,9 @@ async function migrateFile(
   checker: CheckService,
   student: ModelProvider,
   save: () => void,
+  run: { config: LithifyConfig; control: RunControl; progress: (message: string) => void },
 ): Promise<void> {
+  const { config, control, progress } = run;
   const abs = path.join(absRoot, ...rec.from.split("/"));
   const log = (
     attempt: number,
@@ -451,6 +556,7 @@ async function migrateFile(
     response: CompleteResponse | undefined,
     latencyMs: number,
     info?: TruncatedCallInfo,
+    reasonsOverride?: string[],
   ) =>
     appendAttempt(absRoot, {
       timestamp: new Date().toISOString(),
@@ -465,7 +571,7 @@ async function migrateFile(
       costSource: response?.costSource ?? info?.costSource ?? null,
       latencyMs,
       result,
-      reasons: rec.reasons,
+      reasons: reasonsOverride ?? rec.reasons,
       recipeVersion: recipe.version,
       ...(response !== undefined
         ? {
@@ -492,6 +598,7 @@ async function migrateFile(
     rec.attempts = attemptNumber;
     log(attemptNumber, "needs-human", undefined, 0);
     save();
+    progress(`Done ${rec.from}: needs-human (${rec.from} no longer exists)`);
     return;
   }
   const source = fs.readFileSync(abs, "utf8");
@@ -503,6 +610,7 @@ async function migrateFile(
     rec.attempts = attemptNumber;
     log(attemptNumber, "needs-human", undefined, 0);
     save();
+    progress(`Done ${rec.from}: needs-human (${rename.message})`);
     return;
   }
 
@@ -520,26 +628,73 @@ async function migrateFile(
   let response: CompleteResponse | undefined;
   let latencyMs = 0;
   for (;;) {
+    if (control.stopping) {
+      save();
+      throw control.stopFailure ?? new PipelineStopped("Run stopped.", "cost-limit");
+    }
+    const controller = new AbortController();
+    const callId = control.register(rename.to, controller);
     const started = Date.now();
+    let timedOut = false;
+    let deadlineTimer: NodeJS.Timeout | undefined;
+    const deadline = new Promise<never>((_, reject) => {
+      deadlineTimer = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+        reject(new TransientCallError(`per-attempt deadline of ${config.timeoutMs}ms exceeded`, "timeout"));
+      }, config.timeoutMs);
+    });
+    deadline.catch(() => {});
     try {
-      response = await student.complete({
+      const call = student.complete({
         role: "student",
         system,
         messages: [{ role: "user", content: user }],
         maxTokens,
         files: [rename.to],
+        signal: controller.signal,
       });
+      call.catch(() => {});
+      response = await Promise.race([call, deadline]);
       latencyMs = Date.now() - started;
       break;
     } catch (err) {
       latencyMs = Date.now() - started;
-      if (err instanceof UsageLimitError) throw new PipelineStopped(err.message, "usage-limit");
-      if (err instanceof CostLimitError) throw new PipelineStopped(err.message, "cost-limit");
+      if (err instanceof UsageLimitError) {
+        control.unregister(callId); // this call has already ended; do not name it as in flight
+        throw control.stop(new PipelineStopped(err.message, "usage-limit"));
+      }
+      if (err instanceof CostLimitError) {
+        control.unregister(callId);
+        throw control.stop(new PipelineStopped(err.message, "cost-limit"));
+      }
       if (err instanceof HttpError && (err.status === 401 || err.status === 403)) {
-        throw new PipelineStopped(`Authentication failed (${err.status}).`, "auth");
+        control.unregister(callId);
+        throw control.stop(new PipelineStopped(`Authentication failed (${err.status}).`, "auth"));
+      }
+      if (control.stopping) {
+        // Cancelled because another call stopped the run: leave the file pending.
+        save();
+        throw control.stopFailure ?? new PipelineStopped("Run stopped.", "cost-limit");
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      if (timedOut || err instanceof TransientCallError) {
+        // Timeout or network error: not a failed file. It stays pending so the
+        // next attempt (on resume) starts fresh as a first attempt.
+        rec.status = "pending";
+        rec.reasons = [];
+        delete rec.fail;
+        delete rec.unusable;
+        delete rec.candidateFile;
+        delete rec.candidateFirstTry;
+        log(attemptNumber, "error", undefined, latencyMs, undefined, [
+          timedOut ? `timeout: ${message}` : `transient: ${message}`,
+        ]);
+        save();
+        progress(`Pending ${rec.from} -> ${rec.target}: ${message} (left pending; not counted as failed)`);
+        return;
       }
       // No usable output: the repair asks the teacher for the whole file.
-      const message = err instanceof Error ? err.message : String(err);
       const truncated = err instanceof TruncatedResponseError;
       const info = truncated ? err.info : undefined;
       rec.status = "failed";
@@ -562,8 +717,12 @@ async function migrateFile(
         save();
         continue;
       }
+      progress(`Done ${rec.from} -> ${rec.target}: failed (${response?.modelUsed ?? "no reply"}): ${rec.reasons[0] ?? "failed"}`);
       save();
       return;
+    } finally {
+      if (deadlineTimer !== undefined) clearTimeout(deadlineTimer);
+      control.unregister(callId);
     }
   }
 
@@ -592,6 +751,9 @@ async function migrateFile(
       ...evaluation.fail.escapeHatches.map((h) => `escape hatch ${h.kind} at line ${h.line}: ${h.text}`),
     ];
     log(attemptNumber, "failed", response, latencyMs);
+    progress(
+      `Done ${rec.from} -> ${rec.target}: failed (${response.modelUsed}, ${formatCallCost(response.costUsd)}): ${rec.reasons[0] ?? "failed"}`,
+    );
   } else {
     rec.status = "passed";
     rec.firstTry = attemptNumber === 1;
@@ -604,8 +766,15 @@ async function migrateFile(
     delete rec.rechecked;
     if (evaluation.runtime !== undefined) recordRuntimeChecks(path.join(absRoot, ".lithify"), [evaluation.runtime]);
     log(attemptNumber, "passed", response, latencyMs);
+    progress(
+      `Done ${rec.from} -> ${rec.target}: passed (${attemptNumber === 1 ? "first try" : "retry"}, ${response.modelUsed}, ${formatCallCost(response.costUsd)})`,
+    );
   }
   save();
+}
+
+function formatCallCost(costUsd: number | null): string {
+  return costUsd === null ? "unpriced" : `$${costUsd.toFixed(4)}`;
 }
 
 /**

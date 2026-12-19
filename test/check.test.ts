@@ -99,6 +99,8 @@ describe("setupTsconfig: extends an existing tsconfig instead of overwriting it"
     expect(checkConfig.compilerOptions.strict).toBe(true);
     expect(checkConfig.compilerOptions.allowJs).toBe(true);
     expect(checkConfig.compilerOptions.noEmit).toBe(true);
+    // The check config uses at least ES2022 without editing the repo's config.
+    expect(checkConfig.compilerOptions.target).toBe("ES2022");
     // Existing include is inherited, not re-declared.
     expect(checkConfig.include).toBeUndefined();
 
@@ -107,7 +109,7 @@ describe("setupTsconfig: extends an existing tsconfig instead of overwriting it"
     expect(project?.configPath).toBe(path.join(tmpDir, ".lithify", "tsconfig.check.json"));
     expect(project?.options.strict).toBe(true);
     expect(project?.options.paths?.["@/*"]).toEqual(["./src/*"]);
-    expect(project?.options.target).toBe(ts.ScriptTarget.ES2020);
+    expect(project?.options.target).toBe(ts.ScriptTarget.ES2022);
   });
 
   it("extends a jsconfig.json when that is what the repo has", () => {
@@ -119,7 +121,12 @@ describe("setupTsconfig: extends an existing tsconfig instead of overwriting it"
       fs.readFileSync(path.join(tmpDir, ".lithify", "tsconfig.check.json"), "utf8"),
     );
     expect(checkConfig.extends).toBe("../jsconfig.json");
+    expect(checkConfig.compilerOptions.target).toBe("ES2022");
     expect(fs.existsSync(path.join(tmpDir, "tsconfig.json"))).toBe(false);
+    // The repo's own jsconfig.json was not edited.
+    expect(JSON.parse(fs.readFileSync(path.join(tmpDir, "jsconfig.json"), "utf8"))).toEqual({
+      compilerOptions: { target: "ES2019" },
+    });
   });
 
   it("adds root-level include globs when the existing config declares none", () => {

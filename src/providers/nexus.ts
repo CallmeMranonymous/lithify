@@ -84,6 +84,7 @@ export function createNexusProvider(
       messages: req.messages,
       maxTokens: req.maxTokens,
       ctx,
+      ...(req.signal !== undefined ? { signal: req.signal } : {}),
     });
   }
 
@@ -97,6 +98,7 @@ export function createNexusProvider(
         messages: req.messages,
         maxTokens: req.maxTokens,
         ctx,
+        ...(req.signal !== undefined ? { signal: req.signal } : {}),
         extraHeaders: { "x-anthropic-api-key": anthropicKey },
       });
     } catch (fireworksError) {
@@ -113,6 +115,7 @@ export function createNexusProvider(
           messages: req.messages,
           maxTokens: req.maxTokens,
           ctx,
+          ...(req.signal !== undefined ? { signal: req.signal } : {}),
         });
       } catch (anthropicError) {
         if (anthropicError instanceof HttpError && isAnthropicCreditError(anthropicError.status, anthropicError.body)) {

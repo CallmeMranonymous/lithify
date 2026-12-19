@@ -46,6 +46,7 @@ export async function openAiChat(params: {
   maxTokens: number;
   ctx: RemoteContext;
   extraHeaders?: Record<string, string>;
+  signal?: AbortSignal | undefined;
 }): Promise<RemoteCallResult> {
   const response = await postJson(
     `${params.baseUrl.replace(/\/$/, "")}/chat/completions`,
@@ -62,7 +63,7 @@ export async function openAiChat(params: {
         ...params.messages.map((m) => ({ role: m.role, content: m.content })),
       ],
     },
-    httpOptions(params.ctx),
+    httpOptions(params.ctx, params.signal),
   );
 
   const json = safeJson(response.text) as {
@@ -94,6 +95,7 @@ export async function anthropicChat(params: {
   messages: readonly Msg[];
   maxTokens: number;
   ctx: RemoteContext;
+  signal?: AbortSignal | undefined;
 }): Promise<RemoteCallResult> {
   const response = await postJson(
     `${params.baseUrl.replace(/\/$/, "")}/v1/messages`,
@@ -108,7 +110,7 @@ export async function anthropicChat(params: {
       max_tokens: params.maxTokens,
       messages: params.messages.map((m) => ({ role: m.role, content: m.content })),
     },
-    httpOptions(params.ctx),
+    httpOptions(params.ctx, params.signal),
   );
 
   const json = safeJson(response.text) as {
@@ -177,13 +179,14 @@ export function anthropicCreditMessage(): string {
   );
 }
 
-function httpOptions(ctx: RemoteContext): HttpOptions {
+function httpOptions(ctx: RemoteContext, signal?: AbortSignal | undefined): HttpOptions {
   return {
     fetchImpl: ctx.fetchImpl,
     sleep: ctx.sleep,
     timeoutMs: ctx.timeoutMs,
     retry: ctx.retry,
     secrets: ctx.secrets,
+    ...(signal !== undefined ? { signal } : {}),
   };
 }
 

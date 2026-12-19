@@ -36,6 +36,7 @@ export {
   postJson,
   readCalls,
   redact,
+  TransientCallError,
   resolveCost,
   USAGE_LIMIT_CODE,
   UsageLimitError,
@@ -53,7 +54,9 @@ export type {
 export {
   PipelineError,
   PipelineStopped,
+  RunControl,
   STOPPED_EXIT_CODE,
+  STOP_WAIT_LOG_MS,
   runPipeline,
 } from "./pipeline/run.ts";
 export type { PipelineOptions, PipelineResult } from "./pipeline/run.ts";
@@ -75,6 +78,8 @@ export type { IntegrityResult } from "./apply/integrity.ts";
 export { applyEdits, EDIT_FORMAT_EXAMPLE, parseEdits } from "./apply/edits.ts";
 export type { ApplyEditsResult, EditError, SearchReplaceEdit } from "./apply/edits.ts";
 export { DriftError, FileGuard, sha256 } from "./apply/guard.ts";
+export { findEscapeHatches, findTypeWorkarounds, strictnessScore } from "./check/escapeHatches.ts";
+export type { EscapeHatch, EscapeHatchKind, TypeWorkaround } from "./check/escapeHatches.ts";
 export type { PlannedWrite, RollbackResult } from "./apply/guard.ts";
 export { compareRuntime, lineDiff, normalize as normalizeRuntime } from "./check/runtimeEquivalence.ts";
 export type { RuntimeCheck, RuntimeStatus } from "./check/runtimeEquivalence.ts";
@@ -138,8 +143,6 @@ export type {
 } from "./check/tsconfig.ts";
 export { containsJsx, planRename } from "./check/renames.ts";
 export type { RenamePlan, TargetExtension } from "./check/renames.ts";
-export { findEscapeHatches, strictnessScore } from "./check/escapeHatches.ts";
-export type { EscapeHatch, EscapeHatchKind } from "./check/escapeHatches.ts";
 export {
   CheckService,
   checkFile,

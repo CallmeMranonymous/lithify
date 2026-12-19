@@ -24,7 +24,11 @@ export async function runAccountedCall(params: {
   call: () => Promise<RemoteCallResult>;
 }): Promise<CompleteResponse> {
   const { req, tracker } = params;
-  const reservation = tracker.reserve(estimateCallCostUsd(params.config, params.requestedModel, req));
+  const observed = tracker.observedFor(params.requestedModel);
+  const reservation = tracker.reserve(
+    estimateCallCostUsd(params.config, params.requestedModel, req, observed),
+    params.requestedModel,
+  );
   const startedAt = Date.now();
 
   let result: RemoteCallResult;
@@ -35,7 +39,7 @@ export async function runAccountedCall(params: {
     throw err;
   }
   const latencyMs = Math.max(0, Date.now() - startedAt);
-  tracker.settle(reservation, result.modelUsed, result.costUsd);
+  tracker.settle(reservation, result.modelUsed, result.costUsd, result.usage);
 
   const modelClass = classifyModel(result.modelUsed);
   if (params.lithifyDir !== undefined) {

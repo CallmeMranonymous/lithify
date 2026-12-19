@@ -304,6 +304,13 @@ function formatPipelineResult(result: PipelineResult): string {
     lines.push("", "Needs human (original JS restored):");
     for (const rec of result.needsHuman) lines.push(`  ${rec.from} [${rec.status}]: ${rec.reasons[0] ?? "failed"}`);
   }
+  if (result.pending.length > 0) {
+    lines.push("", "Pending (left as JS after a timeout or network error; retried on resume):");
+    for (const rec of result.pending) lines.push(`  ${rec.from}`);
+  }
+  if (!state.done && state.stopped !== undefined) {
+    lines.push("", `Run not finished: ${state.stopped}`);
+  }
   lines.push("", "Per-attempt log: .lithify/attempts.jsonl; calls: .lithify/calls.jsonl", "");
   return lines.join("\n");
 }

@@ -174,6 +174,47 @@ export function findEscapeHatches(fileName: string, source: string): EscapeHatch
   return hatches.sort((a, b) => a.line - b.line || a.column - b.column);
 }
 
+/** A type workaround: type-checking is silenced with `as never` (often to
+ *  make a value fit where the code's real types do not). Reported separately
+ *  from escape hatches: it is not a pass/fail gate, but it is surfaced so it
+ *  can be reviewed. */
+export interface TypeWorkaround {
+  kind: "as-never";
+  /** 1-based line. */
+  line: number;
+  /** 1-based column. */
+  column: number;
+  /** Source text of the assertion. */
+  text: string;
+}
+
+/**
+ * Find `as never` / `<never>x` assertions with the compiler API. Detected and
+ * reported as a type workaround, not as an escape hatch (a file with `as never`
+ * can still pass the checker).
+ */
+export function findTypeWorkarounds(fileName: string, source: string): TypeWorkaround[] {
+  const scriptKind = /\.(tsx|jsx)$/i.test(fileName) ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sourceFile = ts.createSourceFile(fileName, source, ts.ScriptTarget.Latest, true, scriptKind);
+  const found: TypeWorkaround[] = [];
+  const visit = (node: ts.Node): void => {
+    const isAssertion = ts.isAsExpression(node) || ts.isTypeAssertionExpression(node);
+    if (isAssertion && node.type.kind === ts.SyntaxKind.NeverKeyword) {
+      const start = node.getStart(sourceFile);
+      const { line, character } = sourceFile.getLineAndCharacterOfPosition(start);
+      found.push({
+        kind: "as-never",
+        line: line + 1,
+        column: character + 1,
+        text: source.slice(start, node.getEnd()).replace(/\s+/g, " "),
+      });
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sourceFile);
+  return found.sort((a, b) => a.line - b.line || a.column - b.column);
+}
+
 /**
  * Strictness score per file, 0–100: 100 with no escape hatches, minus 25 per
  * hatch (floor 0). Zero hatches is the only passing score for the checker.

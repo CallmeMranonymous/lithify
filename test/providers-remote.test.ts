@@ -353,10 +353,31 @@ describe("cost ceiling and secret redaction", () => {
       openAiOk("deepseek-v4p1-flash-1214-ultrafast", "ok", { cost: estimate }),
     );
     const provider = createNexusProvider(config, CREDS, { fetchImpl });
-    await provider.complete(studentReq()); // spent 1x
-    await provider.complete(studentReq()); // spent 2x; 2x + 1x estimate > 2.5x
+    await provider.complete(studentReq()); // spent 1x; observed output is tiny (20 tokens)
+    await provider.complete(studentReq()); // spent 2x
+    // After observing real usage the next reservation is much smaller, so the
+    // cap (2.5x) still has room for one more small call; the 4th pushes spend
+    // over the cap and is refused before it is sent.
+    await provider.complete(studentReq()); // spent 3x > 2.5x cap
     await expect(provider.complete(studentReq())).rejects.toBeInstanceOf(CostLimitError);
-    expect(requests).toHaveLength(2); // the third call was never sent
+    expect(requests).toHaveLength(3);
+    expect(provider.tracker.spentUsd).toBeCloseTo(estimate * 3, 10);
+  });
+
+  it("refuses a call once actual spend has reached maxCostUsd, even if its estimate is tiny", async () => {
+    const config = configWith();
+    config.pricing["auto"] = { inputPerMillion: 1, outputPerMillion: 1 };
+    const estimate = estimateCallCostUsd(config, "auto", studentReq());
+    config.maxCostUsd = estimate * 1.5;
+    const { fetchImpl, requests } = makeFetch(() =>
+      // Actual cost is higher than the reservation estimate.
+      openAiOk("deepseek-v4p1-flash-1214-ultrafast", "ok", { cost: estimate * 2 }),
+    );
+    const provider = createNexusProvider(config, CREDS, { fetchImpl });
+    await provider.complete(studentReq()); // settles at 2x > 1.5x cap
+    expect(provider.tracker.spentUsd).toBeCloseTo(estimate * 2, 10);
+    await expect(provider.complete(studentReq())).rejects.toBeInstanceOf(CostLimitError);
+    expect(requests).toHaveLength(1);
   });
 
   it("redacts keys from error messages: HTTP error bodies, network errors, and calls.jsonl", async () => {

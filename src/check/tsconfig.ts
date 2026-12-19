@@ -141,6 +141,10 @@ export function setupTsconfig(repoRoot: string, options: TsconfigSetupOptions = 
   if (hasJsx && existingOptions["jsx"] === undefined) {
     overrideOptions["jsx"] = "react-jsx";
   }
+  // The check config uses at least ES2022 (standard library and syntax) even
+  // when the repo's own config targets something older (e.g. jsconfig with
+  // target ES6). The repo's config itself is never edited.
+  applyMinimumEs2022(existingOptions, overrideOptions);
 
   const checkConfig: Record<string, unknown> = {
     extends: `../${existing}`,
@@ -193,6 +197,57 @@ export function loadCheckProject(repoRoot: string): CheckProject | undefined {
     };
   }
   return undefined;
+}
+
+/** ES2022 is the minimum target and lib level for the check config. */
+const MIN_ES_YEAR = 2022;
+const ESNEXT_YEAR = 9999;
+
+/** Year of an ES lib/target name ("ES6" = 2015, "ESNext" = newest), or
+ *  undefined when the name is not an ES target/lib entry (e.g. "DOM"). */
+function esYear(name: unknown): number | undefined {
+  if (typeof name !== "string") return undefined;
+  const match = /^es(\d+)?(?:\.|$)/i.exec(name.trim());
+  if (!match) return undefined;
+  if (match[1] === undefined) {
+    // "ESNext" (no digits) is newer than any year; bare "ES" is not a name TS accepts.
+    return /^esnext$/i.test(name.trim()) ? ESNEXT_YEAR : undefined;
+  }
+  const digits = Number(match[1]);
+  if (digits === 6) return 2015; // legacy alias
+  if (digits < 100) return digits; // ES3, ES5
+  return digits;
+}
+
+/**
+ * Layer a minimum ES2022 target/lib onto the Lithify check config only
+ * (never the repo's own file): lower `target` becomes ES2022; any explicit
+ * `lib` entries below ES2022 are upgraded to ES2022 while non-ES entries
+ * (DOM, DOM.Iterable, …) and newer entries are kept.
+ */
+function applyMinimumEs2022(
+  existingOptions: Record<string, unknown>,
+  overrideOptions: Record<string, unknown>,
+): void {
+  const existingTargetYear = esYear(existingOptions["target"]);
+  if (existingTargetYear === undefined || existingTargetYear < MIN_ES_YEAR) {
+    overrideOptions["target"] = `ES${MIN_ES_YEAR}`;
+  }
+  const existingLib = existingOptions["lib"];
+  if (Array.isArray(existingLib)) {
+    let upgraded = false;
+    const mapped: string[] = [];
+    for (const entry of existingLib) {
+      const year = esYear(entry);
+      if (year !== undefined && year < MIN_ES_YEAR) {
+        upgraded = true;
+        if (!mapped.includes(`ES${MIN_ES_YEAR}`)) mapped.push(`ES${MIN_ES_YEAR}`);
+      } else if (typeof entry === "string" && !mapped.includes(entry)) {
+        mapped.push(entry);
+      }
+    }
+    if (upgraded) overrideOptions["lib"] = mapped;
+  }
 }
 
 function findExistingConfig(absRoot: string): string | undefined {

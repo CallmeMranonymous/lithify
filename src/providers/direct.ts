@@ -71,6 +71,7 @@ export function createDirectProvider(
               messages: req.messages,
               maxTokens: req.maxTokens,
               ctx: ctx([key]),
+              ...(req.signal !== undefined ? { signal: req.signal } : {}),
             }),
         });
       }
@@ -95,6 +96,7 @@ export function createDirectProvider(
               messages: req.messages,
               maxTokens: req.maxTokens,
               ctx: ctx([key]),
+              ...(req.signal !== undefined ? { signal: req.signal } : {}),
             });
           } catch (err) {
             if (err instanceof HttpError && isAnthropicCreditError(err.status, err.body)) {
